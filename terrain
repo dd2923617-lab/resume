@@ -1,0 +1,2951 @@
+-- TERRAIN BUILDER V16 by SYGKMUNII (Remake: Zeyy)
+
+-- =====================================================
+-- TERRAIN BUILDER V16
+-- Taruh di: StarterPlayerScripts  (Plugin = FALSE)
+-- =====================================================
+
+local Players          = game:GetService("Players")
+local Workspace        = game:GetService("Workspace")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local mouse  = player:GetMouse()
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name           = "TerrainBuilderGui"
+screenGui.ResetOnSpawn   = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.IgnoreGuiInset = true
+do
+    local ok, pg = pcall(function() return player:WaitForChild("PlayerGui", 5) end)
+    if ok and pg then
+        screenGui.Parent = pg
+    else
+        screenGui.Parent = game:GetService("CoreGui")
+    end
+end
+
+-- =====================================================
+-- KONSTANTA
+-- =====================================================
+local PANEL_W       = 420
+local PANEL_H       = 580
+local MAT_W         = 420
+local MAT_H         = 400
+local TERRAIN_LIMIT = 660
+local PAD           = 8
+local ROW_H         = 36
+local ROW_G         = 5
+local IW            = PANEL_W - PAD*2
+local FONT_SIZE     = 16
+local BTN_FONT      = Enum.Font.GothamBold
+
+-- =====================================================
+-- DRAGGABLE
+-- =====================================================
+local function makeDraggable(frame, handle)
+	local h = handle or frame
+	local dragging, dragStart, startPos = false, nil, nil
+	h.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true; dragStart = input.Position; startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	h.InputChanged:Connect(function(input)
+		if (input.UserInputType == Enum.UserInputType.MouseMovement
+		or  input.UserInputType == Enum.UserInputType.Touch) and dragging then
+			local d = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset+d.X, startPos.Y.Scale, startPos.Y.Offset+d.Y)
+		end
+	end)
+end
+
+-- =====================================================
+-- VARIABLES
+-- =====================================================
+local width, height, depth = 6, 6, 6
+local currentBlockSize  = Vector3.new(width, height, depth)
+local placementEnabled  = false
+local showMaterialList  = false
+local tunnelMode        = false
+local isMouseDown       = false
+local panelVisible      = true
+local limitReached      = false
+local roadMode          = false
+local paintMode         = false
+local flatMode          = false
+local flatY             = nil
+local tapMode           = false
+local partToTerrainMode = false
+
+local indicatorEnabled   = false
+local indicatorModeIndex = 1
+local indicatorModes     = {"CROSSHAIR","CURSOR"}
+
+-- [V13] Camera lock
+local cameraLocked       = false
+local lockedCameraCFrame = nil
+
+-- [V14] New modes
+local eraserMode    = false
+local fillMode      = false
+local fillPointA    = nil
+local fillPending   = false
+
+-- [V15] New modes
+local smoothMode    = false
+local flattenMode   = false
+local flattenY      = nil    -- Y target untuk flatten
+local raiseMode     = false
+local lowerMode     = false
+local gridVisible   = false
+local gridObjects   = {}     -- Part/Line grid objects
+
+-- [V15] Per-material custom colors (override)
+local customMatColors = {}  -- {[matName] = Color3}
+
+-- [V15] Smooth/Sculpt cooldown
+local lastSmoothTime  = 0
+local lastSculptTime  = 0
+local sculptCooldown  = 0.06
+
+-- =====================================================
+-- [V16] BRUSH CURSOR - lingkaran 3D di terrain
+-- =====================================================
+local brushCursorPart     = nil   -- Part transparan yang jadi brush circle
+local brushCursorEnabled  = true  -- default ON
+local brushCursorMode     = "TERRAIN"  -- "TERRAIN" atau "SCREEN"
+local lastBrushCursorPos  = Vector3.new(0,0,0)
+
+-- =====================================================
+-- [V16] F3X STATE
+-- =====================================================
+local f3xMode           = false   -- F3X panel aktif
+local f3xTool           = "SELECT"  -- SELECT/MOVE/RESIZE/ROTATE/DELETE/COLOR/ANCHOR/CLONE/LOCK
+local f3xSelected       = {}      -- {[part]=true} multi-select
+local f3xHighlights     = {}      -- {[part]=SelectionBox}
+local f3xDragging       = false
+local f3xDragStart      = nil
+local f3xDragPartStart  = {}      -- {[part]=CFrame awal}
+local f3xSnapGrid       = 1       -- snap grid size untuk move
+
+-- =====================================================
+-- [V16] ARC/DOME STATE
+-- =====================================================
+local arcMode      = false
+local arcTool      = "DOME"  -- DOME/ARCWALL/TRENCH/RAMP
+local arcPointA    = nil
+local arcPending   = false
+
+-- [V14] UNDO / REDO STACKS
+-- Paint undo stack: setiap entry = {region, sizePx, beforeSnap, afterMat}
+-- Karena ReadVoxels/WriteVoxels butuh ukuran tertentu, kita pakai snapshot voxel 4-stud
+local MAX_HISTORY   = 100
+local paintUndoStack = {}   -- [{pos, size, beforeOccupancy, beforeMaterial, afterMat}]
+local paintRedoStack = {}   -- sama
+-- Brush undo sekarang juga punya redo
+local brushRedoStack = {}   -- [{matName, entry}] untuk redo brush
+
+local function clampHistoryStack(stack)
+	while #stack > MAX_HISTORY do table.remove(stack, 1) end
+end
+
+local function updateUndoRedoBtns() end -- forward declare, diisi nanti setelah UI
+
+local lastBrushTime     = 0
+local brushCooldown     = 0.08
+local lastRoadBrushTime = 0
+local roadBrushCooldown = 0.05
+local lastRoadPos       = nil
+local lastBrushPos      = nil
+
+local materials = {
+	"Grass","Ground","Mud","Sand","Snow","LeafyGrass",
+	"Rock","Slate","Basalt","Cobblestone","Granite",
+	"Limestone","Pavement","Salt","CrackedLava","Marble",
+	"Water","Ice","Glacier",
+	"Brick","Concrete","Plastic","Wood","WoodPlanks",
+	"Metal","DiamondPlate"
+}
+
+local materialNames = {
+	Grass="Rumput",        Ground="Tanah",         Mud="Lumpur",
+	Sand="Pasir",          Snow="Salju",            LeafyGrass="Rmpt Daun",
+	Rock="Batu",           Slate="Batu Tulis",      Basalt="Basalt",
+	Cobblestone="Batu Cbl",Granite="Granit",        Limestone="Batu Kapur",
+	Pavement="Aspal",      Salt="Garam",            CrackedLava="Lava",
+	Marble="Marmer",       Water="Air",             Ice="Es",
+	Glacier="Gletser",     Brick="Bata",            Concrete="Beton",
+	Plastic="Plastik",     Wood="Kayu",             WoodPlanks="Papan",
+	Metal="Logam",         DiamondPlate="Diamond"
+}
+
+local matIndex        = 1
+local currentMaterial = materials[matIndex]
+
+-- =====================================================
+-- GRASS COLORS - 200 WARNA
+-- =====================================================
+local grassColors = {
+	-- Hijau Dasar (1-20)
+	{name="Hijau Muda",      color=Color3.fromRGB(150,220,120)},
+	{name="Hijau Cerah",     color=Color3.fromRGB(120,200,100)},
+	{name="Hijau Normal",    color=Color3.fromRGB(75,151,75)},
+	{name="Hijau Sedang",    color=Color3.fromRGB(60,140,70)},
+	{name="Hijau Tua",       color=Color3.fromRGB(45,120,55)},
+	{name="Hijau Gelap",     color=Color3.fromRGB(30,100,40)},
+	{name="Hijau Lumut",     color=Color3.fromRGB(80,120,60)},
+	{name="Hijau Zamrud",    color=Color3.fromRGB(50,180,100)},
+	{name="Hijau Mint",      color=Color3.fromRGB(170,230,150)},
+	{name="Hijau Daun",      color=Color3.fromRGB(70,160,80)},
+	{name="Hijau Hutan",     color=Color3.fromRGB(40,90,50)},
+	{name="Hijau Zaitun",    color=Color3.fromRGB(85,107,47)},
+	{name="Hijau Pinus",     color=Color3.fromRGB(50,100,60)},
+	{name="Hijau Tropis",    color=Color3.fromRGB(90,180,110)},
+	{name="Hijau Pastel",    color=Color3.fromRGB(140,210,130)},
+	{name="Hijau Neon",      color=Color3.fromRGB(100,255,150)},
+	{name="Hijau Apel",      color=Color3.fromRGB(140,200,100)},
+	{name="Hijau Toska",     color=Color3.fromRGB(100,180,140)},
+	{name="Hijau Army",      color=Color3.fromRGB(70,85,50)},
+	{name="Hijau Botol",     color=Color3.fromRGB(40,70,45)},
+	-- Hijau Variasi A (21-40)
+	{name="Hijau Sage",      color=Color3.fromRGB(130,165,100)},
+	{name="Hijau Lime",      color=Color3.fromRGB(160,230,80)},
+	{name="Hijau Teal",      color=Color3.fromRGB(60,160,120)},
+	{name="Hijau Padang",    color=Color3.fromRGB(95,175,70)},
+	{name="Hijau Savana",    color=Color3.fromRGB(130,160,70)},
+	{name="Hijau Pakis",     color=Color3.fromRGB(80,145,90)},
+	{name="Hijau Musim",     color=Color3.fromRGB(100,190,85)},
+	{name="Hijau Kebun",     color=Color3.fromRGB(60,130,65)},
+	{name="Hijau Bambu",     color=Color3.fromRGB(115,170,80)},
+	{name="Hijau Pekat",     color=Color3.fromRGB(20,60,30)},
+	{name="Hijau Laut",      color=Color3.fromRGB(30,130,100)},
+	{name="Hijau Kapur",     color=Color3.fromRGB(180,240,140)},
+	{name="Hijau Kering",    color=Color3.fromRGB(145,155,75)},
+	{name="Hijau Magis",     color=Color3.fromRGB(55,200,130)},
+	{name="Hijau Kabut",     color=Color3.fromRGB(120,160,110)},
+	{name="Hijau Safar",     color=Color3.fromRGB(105,140,60)},
+	{name="Hijau Kotor",     color=Color3.fromRGB(100,110,55)},
+	{name="Hijau Kaca",      color=Color3.fromRGB(160,210,160)},
+	{name="Hijau Jeruk",     color=Color3.fromRGB(130,180,60)},
+	{name="Hijau Bambu2",    color=Color3.fromRGB(135,175,95)},
+	-- Hijau Variasi B (41-60)
+	{name="Hijau Teh",       color=Color3.fromRGB(110,155,85)},
+	{name="Hijau Kelabu",    color=Color3.fromRGB(100,120,90)},
+	{name="Hijau Kuning",    color=Color3.fromRGB(175,200,80)},
+	{name="Hijau Musim2",    color=Color3.fromRGB(85,165,95)},
+	{name="Hijau Neon2",     color=Color3.fromRGB(120,255,80)},
+	{name="Hijau Biru",      color=Color3.fromRGB(45,150,130)},
+	{name="Hijau Pucat",     color=Color3.fromRGB(190,225,170)},
+	{name="Hijau Sutra",     color=Color3.fromRGB(105,195,120)},
+	{name="Hijau Tembaga",   color=Color3.fromRGB(90,130,75)},
+	{name="Hijau Ultra",     color=Color3.fromRGB(10,80,35)},
+	{name="Hijau Dew",       color=Color3.fromRGB(200,240,180)},
+	{name="Hijau Spring",    color=Color3.fromRGB(130,210,110)},
+	{name="Hijau Emerald",   color=Color3.fromRGB(80,200,120)},
+	{name="Hijau Olive",     color=Color3.fromRGB(107,142,35)},
+	{name="Hijau Fern",      color=Color3.fromRGB(79,121,66)},
+	{name="Hijau Moss2",     color=Color3.fromRGB(138,154,91)},
+	{name="Hijau Jungle",    color=Color3.fromRGB(41,171,135)},
+	{name="Hijau Mantis",    color=Color3.fromRGB(116,195,101)},
+	{name="Hijau Tea",       color=Color3.fromRGB(208,240,192)},
+	{name="Hijau Artichoke", color=Color3.fromRGB(143,151,121)},
+	-- Hijau Variasi C (61-80)
+	{name="Hijau Avocado",   color=Color3.fromRGB(86,130,3)},
+	{name="Hijau Pistachio", color=Color3.fromRGB(147,197,114)},
+	{name="Hijau Spearmint", color=Color3.fromRGB(70,200,160)},
+	{name="Hijau Lettuce",   color=Color3.fromRGB(160,220,120)},
+	{name="Hijau Cactus",    color=Color3.fromRGB(88,130,64)},
+	{name="Hijau Succulent", color=Color3.fromRGB(120,180,100)},
+	{name="Hijau Matcha",    color=Color3.fromRGB(106,140,60)},
+	{name="Hijau Aloe",      color=Color3.fromRGB(145,190,115)},
+	{name="Hijau Basil",     color=Color3.fromRGB(67,110,55)},
+	{name="Hijau Cilantro",  color=Color3.fromRGB(110,170,80)},
+	{name="Hijau Mint2",     color=Color3.fromRGB(189,252,201)},
+	{name="Hijau Seaweed",   color=Color3.fromRGB(44,109,73)},
+	{name="Hijau Clover",    color=Color3.fromRGB(90,165,70)},
+	{name="Hijau Wheat",     color=Color3.fromRGB(165,180,85)},
+	{name="Hijau Swamp",     color=Color3.fromRGB(60,90,40)},
+	{name="Hijau Jade",      color=Color3.fromRGB(0,168,107)},
+	{name="Hijau Forest",    color=Color3.fromRGB(34,85,34)},
+	{name="Hijau Palm",      color=Color3.fromRGB(60,179,113)},
+	{name="Hijau Pine",      color=Color3.fromRGB(31,116,61)},
+	{name="Hijau Meadow",    color=Color3.fromRGB(100,185,85)},
+	-- Hijau Variasi D (81-100)
+	{name="Hijau Valley",    color=Color3.fromRGB(110,165,75)},
+	{name="Hijau Lagoon",    color=Color3.fromRGB(50,170,130)},
+	{name="Hijau Terrain",   color=Color3.fromRGB(95,145,65)},
+	{name="Hijau Plains",    color=Color3.fromRGB(140,190,95)},
+	{name="Hijau Tropics",   color=Color3.fromRGB(55,160,95)},
+	{name="Hijau Rainforest",color=Color3.fromRGB(40,100,55)},
+	{name="Hijau Glade",     color=Color3.fromRGB(120,200,90)},
+	{name="Hijau Thicket",   color=Color3.fromRGB(75,120,55)},
+	{name="Hijau Grove",     color=Color3.fromRGB(90,155,70)},
+	{name="Hijau Canopy",    color=Color3.fromRGB(50,110,60)},
+	{name="Hijau Understory",color=Color3.fromRGB(65,100,50)},
+	{name="Hijau Shrub",     color=Color3.fromRGB(100,140,65)},
+	{name="Hijau Bracken",   color=Color3.fromRGB(115,145,55)},
+	{name="Hijau Heath",     color=Color3.fromRGB(85,120,60)},
+	{name="Hijau Moorland",  color=Color3.fromRGB(95,130,50)},
+	{name="Hijau Tundra",    color=Color3.fromRGB(130,155,80)},
+	{name="Hijau Arctic",    color=Color3.fromRGB(185,215,160)},
+	{name="Hijau Alpine",    color=Color3.fromRGB(110,155,80)},
+	{name="Hijau Subalpine", color=Color3.fromRGB(90,135,65)},
+	{name="Hijau Montane",   color=Color3.fromRGB(75,115,55)},
+	-- Variasi Unik (101-120)
+	{name="Hijau Electric",  color=Color3.fromRGB(0,255,80)},
+	{name="Hijau Matrix",    color=Color3.fromRGB(0,200,50)},
+	{name="Hijau Toxic",     color=Color3.fromRGB(90,255,60)},
+	{name="Hijau Alien",     color=Color3.fromRGB(130,255,100)},
+	{name="Hijau Glow",      color=Color3.fromRGB(50,255,130)},
+	{name="Hijau Cyber",     color=Color3.fromRGB(0,230,100)},
+	{name="Hijau Pulse",     color=Color3.fromRGB(80,255,170)},
+	{name="Hijau Flash",     color=Color3.fromRGB(110,255,140)},
+	{name="Hijau Volt",      color=Color3.fromRGB(145,255,60)},
+	{name="Hijau Zap",       color=Color3.fromRGB(175,255,50)},
+	{name="Hijau Galaxy",    color=Color3.fromRGB(30,120,80)},
+	{name="Hijau Nebula",    color=Color3.fromRGB(45,160,100)},
+	{name="Hijau Cosmos",    color=Color3.fromRGB(20,90,60)},
+	{name="Hijau Aurora",    color=Color3.fromRGB(60,200,140)},
+	{name="Hijau Comet",     color=Color3.fromRGB(100,220,150)},
+	{name="Hijau Orbit",     color=Color3.fromRGB(75,180,120)},
+	{name="Hijau Stellar",   color=Color3.fromRGB(55,150,95)},
+	{name="Hijau Nova",      color=Color3.fromRGB(40,170,110)},
+	{name="Hijau Quasar",    color=Color3.fromRGB(25,130,75)},
+	{name="Hijau Pulsar",    color=Color3.fromRGB(15,100,55)},
+	-- Campuran (121-140)
+	{name="Hijau-Kuning1",   color=Color3.fromRGB(200,220,50)},
+	{name="Hijau-Kuning2",   color=Color3.fromRGB(190,215,70)},
+	{name="Hijau-Kuning3",   color=Color3.fromRGB(180,205,60)},
+	{name="Hijau-Biru1",     color=Color3.fromRGB(40,180,160)},
+	{name="Hijau-Biru2",     color=Color3.fromRGB(55,200,175)},
+	{name="Hijau-Biru3",     color=Color3.fromRGB(70,190,165)},
+	{name="Hijau-Abu1",      color=Color3.fromRGB(130,150,110)},
+	{name="Hijau-Abu2",      color=Color3.fromRGB(120,140,105)},
+	{name="Hijau-Abu3",      color=Color3.fromRGB(110,130,95)},
+	{name="Hijau-Coklat1",   color=Color3.fromRGB(115,135,70)},
+	{name="Hijau-Coklat2",   color=Color3.fromRGB(105,120,60)},
+	{name="Hijau-Coklat3",   color=Color3.fromRGB(95,110,50)},
+	{name="Hijau-Putih1",    color=Color3.fromRGB(210,235,200)},
+	{name="Hijau-Putih2",    color=Color3.fromRGB(220,240,210)},
+	{name="Hijau-Putih3",    color=Color3.fromRGB(230,245,220)},
+	{name="Hijau-Hitam1",    color=Color3.fromRGB(20,45,20)},
+	{name="Hijau-Hitam2",    color=Color3.fromRGB(15,35,15)},
+	{name="Hijau-Hitam3",    color=Color3.fromRGB(10,25,10)},
+	{name="Hijau-Merah1",    color=Color3.fromRGB(140,160,50)},
+	{name="Hijau-Merah2",    color=Color3.fromRGB(130,150,40)},
+	-- Nuansa Spesial (141-160)
+	{name="Rumput Musim Semi",color=Color3.fromRGB(120,210,90)},
+	{name="Rumput Musim Panas",color=Color3.fromRGB(95,175,65)},
+	{name="Rumput Musim Gugur",color=Color3.fromRGB(140,165,55)},
+	{name="Rumput Musim Dingin",color=Color3.fromRGB(155,175,130)},
+	{name="Padang Hijau",    color=Color3.fromRGB(100,190,80)},
+	{name="Sabana Hijau",    color=Color3.fromRGB(145,175,70)},
+	{name="Gurun Hijau",     color=Color3.fromRGB(160,170,75)},
+	{name="Pegunungan Hijau",color=Color3.fromRGB(85,140,65)},
+	{name="Pantai Hijau",    color=Color3.fromRGB(110,195,100)},
+	{name="Danau Hijau",     color=Color3.fromRGB(70,175,120)},
+	{name="Sungai Hijau",    color=Color3.fromRGB(60,165,110)},
+	{name="Rawa Hijau",      color=Color3.fromRGB(80,130,65)},
+	{name="Gua Hijau",       color=Color3.fromRGB(45,95,50)},
+	{name="Vulkanik Hijau",  color=Color3.fromRGB(65,105,45)},
+	{name="Tundra Hijau",    color=Color3.fromRGB(120,150,90)},
+	{name="Arktik Hijau",    color=Color3.fromRGB(170,200,155)},
+	{name="Sahara Hijau",    color=Color3.fromRGB(165,185,80)},
+	{name="Amazon Hijau",    color=Color3.fromRGB(35,110,55)},
+	{name="Borneo Hijau",    color=Color3.fromRGB(45,120,60)},
+	{name="Sumatra Hijau",   color=Color3.fromRGB(55,130,65)},
+	-- Gradasi Gelap (161-180)
+	{name="Hijau G1",        color=Color3.fromRGB(230,250,220)},
+	{name="Hijau G2",        color=Color3.fromRGB(210,240,195)},
+	{name="Hijau G3",        color=Color3.fromRGB(190,230,170)},
+	{name="Hijau G4",        color=Color3.fromRGB(170,220,145)},
+	{name="Hijau G5",        color=Color3.fromRGB(150,210,120)},
+	{name="Hijau G6",        color=Color3.fromRGB(130,195,100)},
+	{name="Hijau G7",        color=Color3.fromRGB(110,180,80)},
+	{name="Hijau G8",        color=Color3.fromRGB(90,165,65)},
+	{name="Hijau G9",        color=Color3.fromRGB(70,150,50)},
+	{name="Hijau G10",       color=Color3.fromRGB(50,130,40)},
+	{name="Hijau G11",       color=Color3.fromRGB(40,115,35)},
+	{name="Hijau G12",       color=Color3.fromRGB(30,100,30)},
+	{name="Hijau G13",       color=Color3.fromRGB(25,85,25)},
+	{name="Hijau G14",       color=Color3.fromRGB(20,70,20)},
+	{name="Hijau G15",       color=Color3.fromRGB(15,55,15)},
+	{name="Hijau G16",       color=Color3.fromRGB(10,40,10)},
+	{name="Hijau G17",       color=Color3.fromRGB(8,30,8)},
+	{name="Hijau G18",       color=Color3.fromRGB(5,20,5)},
+	{name="Hijau G19",       color=Color3.fromRGB(3,12,3)},
+	{name="Hijau G20",       color=Color3.fromRGB(1,5,1)},
+	-- Terakhir (181-200)
+	{name="Hijau Emas",      color=Color3.fromRGB(180,200,60)},
+	{name="Hijau Perunggu",  color=Color3.fromRGB(140,160,55)},
+	{name="Hijau Platinum",  color=Color3.fromRGB(195,215,180)},
+	{name="Hijau Diamond",   color=Color3.fromRGB(160,230,200)},
+	{name="Hijau Ruby",      color=Color3.fromRGB(155,165,50)},
+	{name="Hijau Sapphire",  color=Color3.fromRGB(40,155,135)},
+	{name="Hijau Topaz",     color=Color3.fromRGB(170,210,130)},
+	{name="Hijau Opal",      color=Color3.fromRGB(195,220,185)},
+	{name="Hijau Amethyst",  color=Color3.fromRGB(110,155,100)},
+	{name="Hijau Onyx",      color=Color3.fromRGB(30,50,25)},
+	{name="Hijau Garnet",    color=Color3.fromRGB(120,145,55)},
+	{name="Hijau Quartz",    color=Color3.fromRGB(175,210,155)},
+	{name="Hijau Citrine",   color=Color3.fromRGB(195,205,80)},
+	{name="Hijau Turquoise", color=Color3.fromRGB(64,224,208)},
+	{name="Hijau Malachite", color=Color3.fromRGB(11,218,81)},
+	{name="Hijau Peridot",   color=Color3.fromRGB(154,205,50)},
+	{name="Hijau Aventurine",color=Color3.fromRGB(87,175,92)},
+	{name="Hijau Moss Agate",color=Color3.fromRGB(110,140,80)},
+	{name="Hijau Serpentine",color=Color3.fromRGB(132,165,95)},
+	{name="Hijau Chrysoprase",color=Color3.fromRGB(130,200,140)},
+}
+local currentGrassColorIndex = 3
+
+-- =====================================================
+-- GROUND COLORS - 75 WARNA
+-- =====================================================
+local groundColors = {
+	-- Coklat Dasar (1-25)
+	{name="Coklat Pastel",   color=Color3.fromRGB(190,155,115)},
+	{name="Coklat Muda",     color=Color3.fromRGB(160,120,80)},
+	{name="Coklat Normal",   color=Color3.fromRGB(120,85,50)},
+	{name="Coklat Tanah",    color=Color3.fromRGB(102,92,59)},
+	{name="Coklat Tua",      color=Color3.fromRGB(75,55,30)},
+	{name="Coklat Gelap",    color=Color3.fromRGB(50,35,15)},
+	{name="Coklat Merah",    color=Color3.fromRGB(140,70,40)},
+	{name="Coklat Kopi",     color=Color3.fromRGB(80,50,25)},
+	{name="Coklat Desert",   color=Color3.fromRGB(175,140,90)},
+	{name="Coklat Hitam",    color=Color3.fromRGB(35,25,12)},
+	{name="Tanah Liat",      color=Color3.fromRGB(150,90,55)},
+	{name="Tanah Basah",     color=Color3.fromRGB(85,60,35)},
+	{name="Tanah Bata",      color=Color3.fromRGB(160,80,45)},
+	{name="Tanah Kuning",    color=Color3.fromRGB(170,140,65)},
+	{name="Tanah Abu",       color=Color3.fromRGB(120,110,90)},
+	{name="Tanah Putih",     color=Color3.fromRGB(200,185,155)},
+	{name="Tanah Oker",      color=Color3.fromRGB(180,130,55)},
+	{name="Tanah Kapur",     color=Color3.fromRGB(210,195,160)},
+	{name="Tanah Coklat2",   color=Color3.fromRGB(110,75,42)},
+	{name="Tanah Lumpur",    color=Color3.fromRGB(95,80,50)},
+	{name="Tanah Terang",    color=Color3.fromRGB(195,165,120)},
+	{name="Tanah Terbakar",  color=Color3.fromRGB(130,55,30)},
+	{name="Tanah Hutan",     color=Color3.fromRGB(70,50,28)},
+	{name="Tanah Pasir",     color=Color3.fromRGB(185,160,105)},
+	{name="Tanah Hitam2",    color=Color3.fromRGB(20,15,8)},
+	-- Coklat Variasi (26-50)
+	{name="Coklat Sienna",   color=Color3.fromRGB(160,82,45)},
+	{name="Coklat Umber",    color=Color3.fromRGB(99,81,71)},
+	{name="Coklat Sepia",    color=Color3.fromRGB(112,66,20)},
+	{name="Coklat Taupe",    color=Color3.fromRGB(72,60,50)},
+	{name="Coklat Khaki",    color=Color3.fromRGB(189,183,107)},
+	{name="Coklat Sandy",    color=Color3.fromRGB(194,178,128)},
+	{name="Coklat Tan",      color=Color3.fromRGB(210,180,140)},
+	{name="Coklat Wheat",    color=Color3.fromRGB(245,222,179)},
+	{name="Coklat Bisque",   color=Color3.fromRGB(255,228,196)},
+	{name="Coklat Burlywood",color=Color3.fromRGB(222,184,135)},
+	{name="Coklat Peach",    color=Color3.fromRGB(220,170,120)},
+	{name="Coklat Salmon",   color=Color3.fromRGB(200,120,80)},
+	{name="Coklat Terra",    color=Color3.fromRGB(185,95,60)},
+	{name="Coklat Amber",    color=Color3.fromRGB(195,130,40)},
+	{name="Coklat Ochre",    color=Color3.fromRGB(190,145,50)},
+	{name="Coklat Mahogany", color=Color3.fromRGB(90,40,25)},
+	{name="Coklat Walnut",   color=Color3.fromRGB(75,45,25)},
+	{name="Coklat Chestnut", color=Color3.fromRGB(149,69,53)},
+	{name="Coklat Auburn",   color=Color3.fromRGB(128,52,30)},
+	{name="Coklat Russet",   color=Color3.fromRGB(128,70,27)},
+	{name="Coklat Copper",   color=Color3.fromRGB(184,115,51)},
+	{name="Coklat Bronze",   color=Color3.fromRGB(140,95,45)},
+	{name="Coklat Rust",     color=Color3.fromRGB(183,65,14)},
+	{name="Coklat Brick",    color=Color3.fromRGB(156,75,50)},
+	{name="Coklat Maroon",   color=Color3.fromRGB(128,0,0)},
+	-- Tanah Spesial (51-75)
+	{name="Tanah Sawah",     color=Color3.fromRGB(90,75,40)},
+	{name="Tanah Vulkanik",  color=Color3.fromRGB(45,35,20)},
+	{name="Tanah Gambut",    color=Color3.fromRGB(55,40,20)},
+	{name="Tanah Laterit",   color=Color3.fromRGB(180,90,50)},
+	{name="Tanah Ferral",    color=Color3.fromRGB(160,70,35)},
+	{name="Tanah Podzol",    color=Color3.fromRGB(145,125,95)},
+	{name="Tanah Vertisol",  color=Color3.fromRGB(75,65,45)},
+	{name="Tanah Regolith",  color=Color3.fromRGB(155,140,110)},
+	{name="Tanah Gleysol",   color=Color3.fromRGB(100,100,80)},
+	{name="Tanah Histosol",  color=Color3.fromRGB(40,30,15)},
+	{name="Tanah Andosol",   color=Color3.fromRGB(60,50,35)},
+	{name="Tanah Chernozem", color=Color3.fromRGB(30,25,10)},
+	{name="Tanah Kastanozem",color=Color3.fromRGB(110,85,50)},
+	{name="Tanah Luvisol",   color=Color3.fromRGB(135,100,65)},
+	{name="Tanah Cambisol",  color=Color3.fromRGB(125,95,60)},
+	{name="Tanah Nitisol",   color=Color3.fromRGB(150,80,45)},
+	{name="Tanah Acrisol",   color=Color3.fromRGB(170,100,55)},
+	{name="Tanah Planosol",  color=Color3.fromRGB(115,105,80)},
+	{name="Tanah Calcisol",  color=Color3.fromRGB(205,190,160)},
+	{name="Tanah Gypsisol",  color=Color3.fromRGB(215,205,175)},
+	{name="Tanah Solonetz",  color=Color3.fromRGB(130,120,95)},
+	{name="Tanah Solonchak", color=Color3.fromRGB(200,195,175)},
+	{name="Tanah Durisol",   color=Color3.fromRGB(175,155,115)},
+	{name="Tanah Leptosol",  color=Color3.fromRGB(145,135,105)},
+	{name="Tanah Fluvisol",  color=Color3.fromRGB(105,90,60)},
+}
+local currentGroundColorIndex = 4
+
+local grassOnlyMaterials  = {Grass=true, LeafyGrass=true}
+local groundOnlyMaterials = {Ground=true, Mud=true}
+local colorableMaterials  = {Grass=true, LeafyGrass=true, Ground=true, Mud=true}
+
+local shapes       = {"Balok","Bola","Silinder","Kotak"}
+local shapeIndex   = 1
+local currentShape = shapes[shapeIndex]
+
+local terrainDataByMaterial = {}
+local brushUndoStack        = {}
+local roadData              = {}
+
+local materialEnum = {
+	Grass=Enum.Material.Grass,         Ground=Enum.Material.Ground,
+	Mud=Enum.Material.Mud,             Sand=Enum.Material.Sand,
+	Snow=Enum.Material.Snow,           LeafyGrass=Enum.Material.LeafyGrass,
+	Rock=Enum.Material.Rock,           Slate=Enum.Material.Slate,
+	Basalt=Enum.Material.Basalt,       Cobblestone=Enum.Material.Cobblestone,
+	Granite=Enum.Material.Granite,     Limestone=Enum.Material.Limestone,
+	Pavement=Enum.Material.Pavement,   Salt=Enum.Material.Salt,
+	CrackedLava=Enum.Material.CrackedLava, Marble=Enum.Material.Marble,
+	Water=Enum.Material.Water,         Ice=Enum.Material.Ice,
+	Glacier=Enum.Material.Glacier,     Brick=Enum.Material.Brick,
+	Concrete=Enum.Material.Concrete,   Plastic=Enum.Material.Plastic,
+	Wood=Enum.Material.Wood,           WoodPlanks=Enum.Material.WoodPlanks,
+	Metal=Enum.Material.Metal,         DiamondPlate=Enum.Material.DiamondPlate
+}
+
+local terrainOnlyMaterials = {
+	Grass=true, Ground=true, Mud=true, Sand=true,
+	Snow=true, LeafyGrass=true, Rock=true, Slate=true,
+	Basalt=true, Cobblestone=true, Granite=true, Limestone=true,
+	Pavement=true, Salt=true, CrackedLava=true, Marble=true,
+	Water=true, Ice=true, Glacier=true
+}
+
+local materialToNumber = {
+	Grass=1, Ground=2, Mud=3, Sand=4, Snow=5, LeafyGrass=6,
+	Rock=7, Slate=8, Basalt=9, Cobblestone=10, Granite=11,
+	Limestone=12, Pavement=13, Salt=14, CrackedLava=15,
+	Marble=16, Water=17, Ice=18, Glacier=19
+}
+
+local materialColors = {
+	Grass=Color3.fromRGB(75,151,75),        Ground=Color3.fromRGB(102,92,59),
+	Mud=Color3.fromRGB(92,64,51),           Sand=Color3.fromRGB(194,178,128),
+	Snow=Color3.fromRGB(239,240,240),       LeafyGrass=Color3.fromRGB(106,134,64),
+	Rock=Color3.fromRGB(110,110,110),       Slate=Color3.fromRGB(85,87,98),
+	Basalt=Color3.fromRGB(60,60,60),        Cobblestone=Color3.fromRGB(132,126,135),
+	Granite=Color3.fromRGB(130,130,130),    Limestone=Color3.fromRGB(200,195,180),
+	Pavement=Color3.fromRGB(115,115,115),   Salt=Color3.fromRGB(210,210,210),
+	CrackedLava=Color3.fromRGB(232,88,40),  Marble=Color3.fromRGB(200,200,215),
+	Water=Color3.fromRGB(0,162,255),        Ice=Color3.fromRGB(175,221,255),
+	Glacier=Color3.fromRGB(180,215,240),    Brick=Color3.fromRGB(138,86,62),
+	Concrete=Color3.fromRGB(150,150,150),   Plastic=Color3.fromRGB(200,200,200),
+	Wood=Color3.fromRGB(139,94,60),         WoodPlanks=Color3.fromRGB(160,110,75),
+	Metal=Color3.fromRGB(180,180,180),      DiamondPlate=Color3.fromRGB(160,160,170)
+}
+
+-- =====================================================
+-- [V16] BRUSH CURSOR - Part 3D ngikut permukaan terrain
+-- Menggantikan indikator UI lama sebagai tampilan utama
+-- UI indicator lama tetap ada sebagai fallback/opsional
+-- =====================================================
+local function createBrushCursorPart()
+	if brushCursorPart then brushCursorPart:Destroy() end
+	local p = Instance.new("Part")
+	p.Name = "TB_BrushCursor"
+	p.Anchored = true
+	p.CanCollide = false
+	p.CastShadow = false
+	p.Material = Enum.Material.Neon
+	p.Color = Color3.fromRGB(255, 255, 255)
+	p.Transparency = 0.35
+	p.Size = Vector3.new(width, 0.15, depth)
+	-- Shape cylinder flat = lingkaran di tanah
+	p.Shape = Enum.PartType.Cylinder
+	-- Cylinder di Roblox default vertical, perlu rotate 90 deg agar horizontal
+	p.CFrame = CFrame.new(0, -9999, 0)
+	p.Parent = Workspace
+	brushCursorPart = p
+
+	-- Ring outline (SelectionBox)
+	local sb = Instance.new("SelectionBox")
+	sb.Adornee = p
+	sb.Color3 = Color3.fromRGB(255,255,255)
+	sb.LineThickness = 0.06
+	sb.SurfaceTransparency = 1
+	sb.Parent = Workspace
+	return p, sb
+end
+
+local brushCursorSB = nil
+do
+	local p, sb = createBrushCursorPart()
+	brushCursorSB = sb
+end
+
+local function updateBrushCursorColor()
+	if not brushCursorPart then return end
+	local c
+	if smoothMode then c=Color3.fromRGB(100,150,255)
+	elseif raiseMode then c=Color3.fromRGB(80,220,100)
+	elseif lowerMode then c=Color3.fromRGB(255,120,80)
+	elseif flattenMode then c=Color3.fromRGB(255,220,60)
+	elseif tunnelMode then c=Color3.fromRGB(255,170,30)
+	elseif paintMode then c=Color3.fromRGB(50,200,255)
+	elseif tapMode then c=Color3.fromRGB(80,255,130)
+	elseif roadMode then c=Color3.fromRGB(230,200,50)
+	elseif placementEnabled then c=Color3.fromRGB(255,90,60)
+	else c=Color3.fromRGB(180,180,180) end
+	brushCursorPart.Color = c
+	if brushCursorSB then brushCursorSB.Color3 = c end
+end
+
+local function updateBrushCursorSize()
+	if not brushCursorPart then return end
+	local r = math.max(width, depth)
+	brushCursorPart.Size = Vector3.new(r, 0.15, r)
+end
+
+-- Update posisi brush cursor tiap frame via RenderStepped (nanti di-connect setelah semua setup)
+-- Brush cursor digerakkan di RenderStepped loop utama
+
+-- =====================================================
+-- [V13] INDICATOR SYSTEM UI - tetap ada sebagai opsional
+-- =====================================================
+local IND_SIZE = 80
+
+local function makeCircleFrame(parent, size, color, transparency, zindex)
+	local f = Instance.new("Frame", parent)
+	f.AnchorPoint = Vector2.new(0.5,0.5); f.Position = UDim2.new(0.5,0,0.5,0)
+	f.Size = UDim2.new(0,size,0,size); f.BackgroundColor3 = color
+	f.BackgroundTransparency = transparency; f.BorderSizePixel = 0; f.ZIndex = zindex
+	local c = Instance.new("UICorner",f); c.CornerRadius = UDim.new(1,0)
+	return f
+end
+
+local crosshairFrame = Instance.new("Frame")
+crosshairFrame.Name = "CrosshairIndicator"
+crosshairFrame.Size = UDim2.new(0, IND_SIZE, 0, IND_SIZE)
+crosshairFrame.AnchorPoint = Vector2.new(0.5,0.5)
+crosshairFrame.Position = UDim2.new(0.5,0,0.5,0)
+crosshairFrame.BackgroundTransparency = 1
+crosshairFrame.ZIndex = 200; crosshairFrame.Visible = false; crosshairFrame.Parent = screenGui
+
+local chFill = makeCircleFrame(crosshairFrame, IND_SIZE, Color3.fromRGB(255,100,50), 0.72, 200)
+local chRing = makeCircleFrame(crosshairFrame, IND_SIZE, Color3.fromRGB(0,0,0), 1, 201)
+do local s=Instance.new("UIStroke",chRing); s.Color=Color3.fromRGB(255,130,60); s.Thickness=3; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border end
+local chRingInner = makeCircleFrame(crosshairFrame, IND_SIZE-8, Color3.fromRGB(0,0,0), 1, 201)
+do local s=Instance.new("UIStroke",chRingInner); s.Color=Color3.fromRGB(255,200,150); s.Thickness=1.5; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border end
+local chH = Instance.new("Frame",crosshairFrame); chH.AnchorPoint=Vector2.new(0.5,0.5); chH.Position=UDim2.new(0.5,0,0.5,0)
+chH.Size=UDim2.new(1,6,0,2); chH.BackgroundColor3=Color3.fromRGB(255,255,255); chH.BackgroundTransparency=0.2; chH.BorderSizePixel=0; chH.ZIndex=202
+local chV = Instance.new("Frame",crosshairFrame); chV.AnchorPoint=Vector2.new(0.5,0.5); chV.Position=UDim2.new(0.5,0,0.5,0)
+chV.Size=UDim2.new(0,2,1,6); chV.BackgroundColor3=Color3.fromRGB(255,255,255); chV.BackgroundTransparency=0.2; chV.BorderSizePixel=0; chV.ZIndex=202
+local chDot = makeCircleFrame(crosshairFrame, 8, Color3.fromRGB(255,255,80), 0, 203)
+local chLabel = Instance.new("TextLabel",crosshairFrame); chLabel.AnchorPoint=Vector2.new(0.5,0); chLabel.Position=UDim2.new(0.5,0,1,6)
+chLabel.Size=UDim2.new(0,160,0,24); chLabel.BackgroundColor3=Color3.fromRGB(0,0,0); chLabel.BackgroundTransparency=0.35
+chLabel.TextColor3=Color3.fromRGB(255,200,100); chLabel.Font=Enum.Font.GothamBold; chLabel.TextSize=12; chLabel.ZIndex=202; chLabel.Text="[red] CROSSHAIR"
+do local cc=Instance.new("UICorner",chLabel); cc.CornerRadius=UDim.new(0,5) end
+
+local cursorIndicator = Instance.new("Frame")
+cursorIndicator.Name="CursorIndicator"; cursorIndicator.Size=UDim2.new(0,IND_SIZE,0,IND_SIZE)
+cursorIndicator.AnchorPoint=Vector2.new(0.5,0.5); cursorIndicator.Position=UDim2.new(0.5,0,0.5,0)
+cursorIndicator.BackgroundTransparency=1; cursorIndicator.ZIndex=200; cursorIndicator.Visible=false; cursorIndicator.Parent=screenGui
+local curFill=makeCircleFrame(cursorIndicator,IND_SIZE,Color3.fromRGB(30,160,255),0.72,200)
+local curRing=makeCircleFrame(cursorIndicator,IND_SIZE,Color3.fromRGB(0,0,0),1,201)
+do local s=Instance.new("UIStroke",curRing); s.Color=Color3.fromRGB(50,200,255); s.Thickness=3; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border end
+local curRingInner=makeCircleFrame(cursorIndicator,IND_SIZE-8,Color3.fromRGB(0,0,0),1,201)
+do local s=Instance.new("UIStroke",curRingInner); s.Color=Color3.fromRGB(180,235,255); s.Thickness=1.5; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border end
+local curDot=makeCircleFrame(cursorIndicator,8,Color3.fromRGB(255,255,255),0,203)
+local cursorLabel=Instance.new("TextLabel",cursorIndicator); cursorLabel.AnchorPoint=Vector2.new(0.5,0); cursorLabel.Position=UDim2.new(0.5,0,1,6)
+cursorLabel.Size=UDim2.new(0,160,0,24); cursorLabel.BackgroundColor3=Color3.fromRGB(0,0,0); cursorLabel.BackgroundTransparency=0.35
+cursorLabel.TextColor3=Color3.fromRGB(50,210,255); cursorLabel.Font=Enum.Font.GothamBold; cursorLabel.TextSize=12; cursorLabel.ZIndex=202; cursorLabel.Text="[circle] CURSOR"
+do local clc=Instance.new("UICorner",cursorLabel); clc.CornerRadius=UDim.new(0,5) end
+
+-- -- Update warna indicator sesuai mode aktif ----------
+local function setIndicatorColor(mainColor, ringColor, innerColor, dotColor, labelColor, labelText1, labelText2)
+	chFill.BackgroundColor3 = mainColor
+	for _,v in pairs(chRing:GetChildren()) do if v:IsA("UIStroke") then v.Color = ringColor end end
+	for _,v in pairs(chRingInner:GetChildren()) do if v:IsA("UIStroke") then v.Color = innerColor end end
+	chDot.BackgroundColor3 = dotColor
+	chH.BackgroundColor3 = Color3.fromRGB(255,255,255)
+	chV.BackgroundColor3 = Color3.fromRGB(255,255,255)
+	chLabel.TextColor3 = labelColor; chLabel.Text = labelText1
+	curFill.BackgroundColor3 = mainColor
+	for _,v in pairs(curRing:GetChildren()) do if v:IsA("UIStroke") then v.Color = ringColor end end
+	for _,v in pairs(curRingInner:GetChildren()) do if v:IsA("UIStroke") then v.Color = innerColor end end
+	curDot.BackgroundColor3 = dotColor
+	cursorLabel.TextColor3 = labelColor; cursorLabel.Text = labelText2
+	-- Sync brush cursor 3D
+	updateBrushCursorColor()
+end
+
+local function updateIndicatorVisibility()
+	crosshairFrame.Visible = indicatorEnabled and (indicatorModeIndex==1)
+	cursorIndicator.Visible = indicatorEnabled and (indicatorModeIndex==2)
+end
+
+RunService.RenderStepped:Connect(function()
+	if indicatorEnabled and indicatorModeIndex==2 then
+		local mp = UserInputService:GetMouseLocation()
+		cursorIndicator.Position = UDim2.new(0, mp.X, 0, mp.Y)
+	end
+	-- [V16] Brush Cursor 3D update
+	if brushCursorEnabled and brushCursorPart then
+		updateBrushCursorSize()
+		local unitRay = Workspace.CurrentCamera:ScreenPointToRay(
+			UserInputService:GetMouseLocation().X,
+			UserInputService:GetMouseLocation().Y
+		)
+		local rayResult = Workspace:Raycast(
+			unitRay.Origin, unitRay.Direction * 1000,
+			RaycastParams.new()
+		)
+		if rayResult then
+			local hitPos = rayResult.Position
+			local hitNormal = rayResult.Normal
+			-- Posisikan cursor sedikit di atas permukaan
+			local up = Vector3.new(0,1,0)
+			local cf = CFrame.new(hitPos + hitNormal * 0.2, hitPos + hitNormal * 0.2 + up)
+			-- Rotate cylinder agar flat (90 deg di X)
+			brushCursorPart.CFrame = CFrame.new(hitPos + hitNormal * 0.15) * CFrame.Angles(0, 0, math.pi/2)
+			brushCursorPart.Transparency = 0.35
+		else
+			brushCursorPart.CFrame = CFrame.new(0,-9999,0)
+		end
+	elseif brushCursorPart then
+		brushCursorPart.CFrame = CFrame.new(0,-9999,0)
+	end
+end)
+
+local function updateCrosshairColor()
+	local mc, rc, ic, dc, lc, lt1, lt2
+	if tunnelMode then
+		mc=Color3.fromRGB(255,160,30); rc=Color3.fromRGB(255,200,60); ic=Color3.fromRGB(255,230,150)
+		dc=Color3.fromRGB(255,255,80); lc=Color3.fromRGB(255,210,80); lt1="[yellow] GALI"; lt2="[yellow] GALI"
+	elseif paintMode then
+		mc=Color3.fromRGB(30,160,220); rc=Color3.fromRGB(50,200,255); ic=Color3.fromRGB(180,240,255)
+		dc=Color3.fromRGB(255,255,255); lc=Color3.fromRGB(80,220,255); lt1="[circle] PAINT"; lt2="[circle] PAINT"
+	elseif tapMode then
+		mc=Color3.fromRGB(30,200,80); rc=Color3.fromRGB(60,240,100); ic=Color3.fromRGB(180,255,200)
+		dc=Color3.fromRGB(255,255,80); lc=Color3.fromRGB(80,255,130); lt1="[green] TAP"; lt2="[green] TAP"
+	elseif roadMode then
+		mc=Color3.fromRGB(200,160,30); rc=Color3.fromRGB(240,200,40); ic=Color3.fromRGB(255,235,160)
+		dc=Color3.fromRGB(255,240,80); lc=Color3.fromRGB(255,220,80); lt1="[yellow] JALAN"; lt2="[yellow] JALAN"
+	elseif placementEnabled then
+		mc=Color3.fromRGB(255,80,50); rc=Color3.fromRGB(255,120,60); ic=Color3.fromRGB(255,200,160)
+		dc=Color3.fromRGB(255,255,80); lc=Color3.fromRGB(255,180,100); lt1="[red] BRUSH"; lt2="[red] BRUSH"
+	else
+		mc=Color3.fromRGB(100,100,110); rc=Color3.fromRGB(130,130,145); ic=Color3.fromRGB(180,180,195)
+		dc=Color3.fromRGB(200,200,200); lc=Color3.fromRGB(170,170,185); lt1="[white] STANDBY"; lt2="[white] STANDBY"
+	end
+	setIndicatorColor(mc,rc,ic,dc,lc,lt1,lt2)
+	updateBrushCursorColor()
+end
+
+-- =====================================================
+-- HELPERS
+-- =====================================================
+local function colorToRGB(c) return math.floor(c.R*255+0.5),math.floor(c.G*255+0.5),math.floor(c.B*255+0.5) end
+
+local function getActiveColorRGB(matName)
+	if grassOnlyMaterials[matName] then return colorToRGB(grassColors[currentGrassColorIndex].color)
+	elseif groundOnlyMaterials[matName] then return colorToRGB(groundColors[currentGroundColorIndex].color) end
+	return 0,0,0
+end
+
+local function getTotalTerrainCount()
+	local n=0; for _,list in pairs(terrainDataByMaterial) do n=n+#list end; return n
+end
+
+local function getTerrainObj() return Workspace:FindFirstChildOfClass("Terrain") end
+
+local function normalizeBlockSizeForShape(shape)
+	if shape=="Kotak" then local s=math.min(width,height,depth); return Vector3.new(s,s,s) end
+	return currentBlockSize
+end
+
+local function getSnappedWorldPos()
+	if not mouse or not mouse.Hit then return nil end
+	local pos=mouse.Hit.Position; local g=math.min(width,height,depth)
+	local sx=math.floor(pos.X/g+0.5)*g; local sz=math.floor(pos.Z/g+0.5)*g; local sy
+	if flatMode then
+		if not flatY then flatY=math.floor(pos.Y/g+0.5)*g end; sy=flatY
+	else sy=math.floor(pos.Y/g+0.5)*g end
+	return Vector3.new(sx,sy,sz)
+end
+
+-- Detect shape from part
+local function detectPartShape(part)
+	if not part or not part:IsA("BasePart") then return "block" end
+	local mesh=part:FindFirstChildOfClass("SpecialMesh")
+	if mesh then
+		if mesh.MeshType==Enum.MeshType.Sphere then return "ball" end
+		if mesh.MeshType==Enum.MeshType.Cylinder then return "cylinder" end
+	end
+	if part.ClassName=="Part" then
+		if part.Shape==Enum.PartType.Ball then return "ball" end
+		if part.Shape==Enum.PartType.Cylinder then return "cylinder" end
+	end
+	return "block"
+end
+
+-- =====================================================
+-- TERRAIN CORE
+-- =====================================================
+local brushTerrainOnlyBtn
+local tapModeBtn
+
+local function applyTerrainDirectly(pos, size, shape, matName)
+	local T=getTerrainObj(); if not T then return nil end
+	if not terrainOnlyMaterials[matName] then return nil end
+	local matE=materialEnum[matName]; if not matE then return nil end
+	if not terrainDataByMaterial[matName] then terrainDataByMaterial[matName]={} end
+	local isColorable=colorableMaterials[matName] and true or false
+	local r,g,b=0,0,0
+	if isColorable then r,g,b=getActiveColorRGB(matName) end
+	local entry={position=pos,size=size,shape=shape,material=matName,isColorable=isColorable,grR=r,grG=g,grB=b}
+	table.insert(terrainDataByMaterial[matName],entry)
+	pcall(function()
+		if shape=="Bola" then T:FillBall(pos,size.X/2,matE)
+		elseif shape=="Silinder" then T:FillCylinder(CFrame.new(pos),size.Y,math.max(size.X,size.Z)*0.5,matE)
+		else T:FillBlock(CFrame.new(pos),size,matE) end
+		if grassOnlyMaterials[matName] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[matName] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+	return entry
+end
+
+local function brushTerrainOnly_Pure(pos)
+	if limitReached then return end
+	if not terrainOnlyMaterials[currentMaterial] then return end
+	local t=tick()
+	if t-lastBrushTime<brushCooldown then return end
+	if lastBrushPos and (pos-lastBrushPos).Magnitude<(math.min(width,height,depth)*0.4) then return end
+	if getTotalTerrainCount()>=TERRAIN_LIMIT then
+		limitReached=true; placementEnabled=false
+		if brushTerrainOnlyBtn then brushTerrainOnlyBtn.Text="[!] LIMIT! CLEAR dulu"; brushTerrainOnlyBtn.BackgroundColor3=Color3.fromRGB(180,50,50) end; return
+	end
+	lastBrushTime=t; lastBrushPos=pos
+	local useSize=normalizeBlockSizeForShape(currentShape)
+	local entry=applyTerrainDirectly(pos,useSize,currentShape,currentMaterial)
+	if entry then
+		table.insert(brushUndoStack,{matName=currentMaterial,index=#terrainDataByMaterial[currentMaterial]})
+		if #brushUndoStack>MAX_HISTORY then table.remove(brushUndoStack,1) end
+		brushRedoStack = {}  -- clear redo on new action
+		if brushTerrainOnlyBtn then brushTerrainOnlyBtn.Text="[mountain] BRUSH ON ["..getTotalTerrainCount().."/"..TERRAIN_LIMIT.."]" end
+		updateUndoRedoBtns()
+	end
+end
+
+local function tapPlaceTerrain(pos)
+	if limitReached then return end
+	if not terrainOnlyMaterials[currentMaterial] then return end
+	if getTotalTerrainCount()>=TERRAIN_LIMIT then limitReached=true; placementEnabled=false; return end
+	local useSize=normalizeBlockSizeForShape(currentShape)
+	local entry=applyTerrainDirectly(pos,useSize,currentShape,currentMaterial)
+	if entry then
+		table.insert(brushUndoStack,{matName=currentMaterial,index=#terrainDataByMaterial[currentMaterial]})
+		if #brushUndoStack>MAX_HISTORY then table.remove(brushUndoStack,1) end
+		brushRedoStack = {}
+		if tapModeBtn then tapModeBtn.Text="[tap] TAP ON ["..getTotalTerrainCount().."/"..TERRAIN_LIMIT.."]" end
+		updateUndoRedoBtns()
+	end
+end
+
+local function paintTerrain(pos)
+	local T=getTerrainObj(); if not T then return end
+	if not terrainOnlyMaterials[currentMaterial] then return end
+	local matE=materialEnum[currentMaterial]; if not matE then return end
+	local t=tick()
+	if t-lastBrushTime<brushCooldown then return end
+	if lastBrushPos and (pos-lastBrushPos).Magnitude<(math.min(width,height,depth)*0.4) then return end
+	lastBrushTime=t; lastBrushPos=pos
+	local useSize=normalizeBlockSizeForShape(currentShape)
+	local halfSize=useSize*0.5
+	local region=Region3.new(pos-halfSize,pos+halfSize)
+
+	-- [V14] Snapshot sebelum paint untuk undo
+	local snapOK, beforeOcc, beforeMat = pcall(function()
+		local RES=4
+		local snappedRegion=region:ExpandToGrid(RES)
+		return T:ReadVoxels(snappedRegion, RES)
+	end)
+
+	pcall(function()
+		for _,fromMat in ipairs({
+			Enum.Material.Grass,Enum.Material.Ground,Enum.Material.Mud,Enum.Material.Sand,
+			Enum.Material.Snow,Enum.Material.LeafyGrass,Enum.Material.Rock,Enum.Material.Slate,
+			Enum.Material.Basalt,Enum.Material.Cobblestone,Enum.Material.Granite,Enum.Material.Limestone,
+			Enum.Material.Pavement,Enum.Material.Salt,Enum.Material.CrackedLava,Enum.Material.Marble,
+			Enum.Material.Water,Enum.Material.Ice,Enum.Material.Glacier}) do
+			if fromMat~=matE then T:ReplaceMaterial(region,4,fromMat,matE) end
+		end
+		if grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+
+	-- Simpan ke paint undo stack jika snapshot berhasil
+	if snapOK and beforeOcc and beforeMat then
+		local entry={
+			pos=pos, size=useSize, region=region:ExpandToGrid(4),
+			beforeOcc=beforeOcc, beforeMat=beforeMat,
+			afterMat=matE,
+			afterGrassColor=(grassOnlyMaterials[currentMaterial] and grassColors[currentGrassColorIndex].color or nil),
+			afterGroundColor=(groundOnlyMaterials[currentMaterial] and groundColors[currentGroundColorIndex].color or nil),
+		}
+		table.insert(paintUndoStack, entry)
+		clampHistoryStack(paintUndoStack)
+		-- Reset redo stack saat ada aksi baru
+		paintRedoStack = {}
+		updateUndoRedoBtns()
+	end
+end
+
+-- [V14] UNDO PAINT
+local function undoPaint()
+	if #paintUndoStack == 0 then return end
+	local T=getTerrainObj(); if not T then return end
+	local entry = table.remove(paintUndoStack)
+	-- Tulis kembali snapshot sebelumnya
+	local ok = pcall(function()
+		T:WriteVoxels(entry.region, 4, entry.beforeOcc, entry.beforeMat)
+	end)
+	if ok then
+		-- Simpan ke redo
+		-- Snapshot state sesudah (current = before yang baru di-write) untuk redo nanti
+		local _, redoOcc, redoMat = pcall(function()
+			return T:ReadVoxels(entry.region, 4)
+		end)
+		table.insert(paintRedoStack, {
+			region=entry.region,
+			beforeOcc=entry.beforeOcc, beforeMat=entry.beforeMat,
+			afterOcc=redoOcc or entry.beforeOcc, afterMat=redoMat or entry.beforeMat,
+			doMat=entry.afterMat,
+			afterGrassColor=entry.afterGrassColor, afterGroundColor=entry.afterGroundColor,
+		})
+		clampHistoryStack(paintRedoStack)
+	end
+	updateUndoRedoBtns()
+end
+
+-- [V14] REDO PAINT
+local function redoPaint()
+	if #paintRedoStack == 0 then return end
+	local T=getTerrainObj(); if not T then return end
+	local entry = table.remove(paintRedoStack)
+	pcall(function()
+		-- Re-apply paint: ReplaceMaterial semua ke target
+		for _,fromMat in ipairs({
+			Enum.Material.Grass,Enum.Material.Ground,Enum.Material.Mud,Enum.Material.Sand,
+			Enum.Material.Snow,Enum.Material.LeafyGrass,Enum.Material.Rock,Enum.Material.Slate,
+			Enum.Material.Basalt,Enum.Material.Cobblestone,Enum.Material.Granite,Enum.Material.Limestone,
+			Enum.Material.Pavement,Enum.Material.Salt,Enum.Material.CrackedLava,Enum.Material.Marble,
+			Enum.Material.Water,Enum.Material.Ice,Enum.Material.Glacier}) do
+			if fromMat~=entry.doMat then T:ReplaceMaterial(entry.region,4,fromMat,entry.doMat) end
+		end
+		if entry.afterGrassColor then T:SetMaterialColor(entry.doMat, entry.afterGrassColor) end
+		if entry.afterGroundColor then T:SetMaterialColor(entry.doMat, entry.afterGroundColor) end
+	end)
+	-- Kembalikan ke undo stack
+	table.insert(paintUndoStack, {
+		pos=Vector3.new(0,0,0), size=Vector3.new(4,4,4),
+		region=entry.region,
+		beforeOcc=entry.beforeOcc, beforeMat=entry.beforeMat,
+		afterMat=entry.doMat,
+		afterGrassColor=entry.afterGrassColor, afterGroundColor=entry.afterGroundColor,
+	})
+	clampHistoryStack(paintUndoStack)
+	updateUndoRedoBtns()
+end
+
+-- [V14] UNDO BRUSH (sekarang support redo juga)
+local function undoBrushWithRedo()
+	if #brushUndoStack==0 then return end
+	local last=table.remove(brushUndoStack)
+	local matName,idx=last.matName,last.index
+	if terrainDataByMaterial[matName] and terrainDataByMaterial[matName][idx] then
+		local data=terrainDataByMaterial[matName][idx]
+		table.remove(terrainDataByMaterial[matName],idx)
+		local T=getTerrainObj()
+		if T then pcall(function()
+			if data.shape=="Bola" then T:FillBall(data.position,data.size.X/2,Enum.Material.Air)
+			elseif data.shape=="Silinder" then T:FillCylinder(CFrame.new(data.position),data.size.Y,math.max(data.size.X,data.size.Z)*0.5,Enum.Material.Air)
+			else T:FillBlock(CFrame.new(data.position),data.size,Enum.Material.Air) end
+		end) end
+		-- Simpan ke brush redo
+		table.insert(brushRedoStack, {matName=matName, data=data})
+		clampHistoryStack(brushRedoStack)
+		if limitReached and getTotalTerrainCount()<TERRAIN_LIMIT then limitReached=false end
+	end
+	updateUndoRedoBtns()
+end
+
+-- [V14] REDO BRUSH
+local function redoBrush()
+	if #brushRedoStack == 0 then return end
+	if getTotalTerrainCount()>=TERRAIN_LIMIT then return end
+	local entry = table.remove(brushRedoStack)
+	local T=getTerrainObj(); if not T then return end
+	local data=entry.data
+	if not terrainDataByMaterial[entry.matName] then terrainDataByMaterial[entry.matName]={} end
+	table.insert(terrainDataByMaterial[entry.matName], data)
+	local idx=#terrainDataByMaterial[entry.matName]
+	local matE=materialEnum[entry.matName]
+	pcall(function()
+		if data.shape=="Bola" then T:FillBall(data.position,data.size.X/2,matE)
+		elseif data.shape=="Silinder" then T:FillCylinder(CFrame.new(data.position),data.size.Y,math.max(data.size.X,data.size.Z)*0.5,matE)
+		else T:FillBlock(CFrame.new(data.position),data.size,matE) end
+		if data.isColorable then
+			if grassOnlyMaterials[entry.matName] then T:SetMaterialColor(matE,Color3.fromRGB(data.grR,data.grG,data.grB))
+			elseif groundOnlyMaterials[entry.matName] then T:SetMaterialColor(matE,Color3.fromRGB(data.grR,data.grG,data.grB)) end
+		end
+	end)
+	table.insert(brushUndoStack, {matName=entry.matName, index=idx})
+	clampHistoryStack(brushUndoStack)
+	updateUndoRedoBtns()
+end
+
+-- [V14] Unified undo/redo (cek mode aktif)
+local function doUndo()
+	if paintMode then undoPaint()
+	else undoBrushWithRedo() end
+end
+local function doRedo()
+	if paintMode then redoPaint()
+	else redoBrush() end
+end
+
+-- [V14] ERASER MODE - FillBlock Air (hapus terrain)
+local lastEraserPos = nil
+local lastEraserTime = 0
+local function eraseTerrain(pos)
+	local T=getTerrainObj(); if not T then return end
+	local t=tick()
+	if t-lastEraserTime<brushCooldown then return end
+	if lastEraserPos and (pos-lastEraserPos).Magnitude<(math.min(width,height,depth)*0.4) then return end
+	lastEraserTime=t; lastEraserPos=pos
+	local useSize=normalizeBlockSizeForShape(currentShape)
+	pcall(function()
+		if currentShape=="Bola" then T:FillBall(pos,useSize.X/2,Enum.Material.Air)
+		elseif currentShape=="Silinder" then T:FillCylinder(CFrame.new(pos),useSize.Y,math.max(useSize.X,useSize.Z)*0.5,Enum.Material.Air)
+		else T:FillBlock(CFrame.new(pos),useSize,Enum.Material.Air) end
+	end)
+end
+
+-- [V14] FILL MODE - klik titik A lalu titik B, isi seluruh region
+local function doFill(posA, posB)
+	local T=getTerrainObj(); if not T then return end
+	if not terrainOnlyMaterials[currentMaterial] then return end
+	local matE=materialEnum[currentMaterial]; if not matE then return end
+	local minP=Vector3.new(math.min(posA.X,posB.X),math.min(posA.Y,posB.Y),math.min(posA.Z,posB.Z))
+	local maxP=Vector3.new(math.max(posA.X,posB.X)+width,math.max(posA.Y,posB.Y)+height,math.max(posA.Z,posB.Z)+depth)
+	local fillSize=maxP-minP; local centerPos=minP+fillSize*0.5
+	pcall(function()
+		T:FillBlock(CFrame.new(centerPos),fillSize,matE)
+		if grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+	-- Simpan ke terrainData
+	if not terrainDataByMaterial[currentMaterial] then terrainDataByMaterial[currentMaterial]={} end
+	local isColorable=colorableMaterials[currentMaterial] and true or false
+	local r,g,b=0,0,0; if isColorable then r,g,b=getActiveColorRGB(currentMaterial) end
+	table.insert(terrainDataByMaterial[currentMaterial],{position=centerPos,size=fillSize,shape="Balok",material=currentMaterial,isColorable=isColorable,grR=r,grG=g,grB=b})
+	table.insert(brushUndoStack,{matName=currentMaterial,index=#terrainDataByMaterial[currentMaterial]})
+	clampHistoryStack(brushUndoStack)
+	brushRedoStack={}
+end
+
+local function createTunnel(pos)
+	if not pos then return end; local T=getTerrainObj(); if not T then return end
+	local useSize=normalizeBlockSizeForShape(currentShape)
+	pcall(function()
+		if currentShape=="Bola" then T:FillBall(pos,useSize.X/2,Enum.Material.Air)
+		elseif currentShape=="Silinder" then T:FillCylinder(CFrame.new(pos),useSize.Y,math.max(useSize.X,useSize.Z)*0.5,Enum.Material.Air)
+		else T:FillBlock(CFrame.new(pos),useSize,Enum.Material.Air) end
+	end)
+end
+
+local function brushRoad(pos)
+	if not pos then return end; local t=tick()
+	if t-lastRoadBrushTime<roadBrushCooldown then return end
+	if lastRoadPos and (pos-lastRoadPos).Magnitude<(math.min(width,height,depth)*0.4) then return end
+	lastRoadBrushTime=t; lastRoadPos=pos; local T=getTerrainObj(); if not T then return end
+	local roadMat=materialEnum[currentMaterial] or Enum.Material.Pavement
+	local roadSize=Vector3.new(currentBlockSize.X,math.max(currentBlockSize.Y*0.5,2),currentBlockSize.Z)
+	pcall(function() T:FillBlock(CFrame.new(pos),roadSize,roadMat) end)
+	local isColorable=colorableMaterials[currentMaterial] and true or false
+	local r,g,b=0,0,0; if isColorable then r,g,b=getActiveColorRGB(currentMaterial) end
+	table.insert(roadData,{position=pos,size=roadSize,shape="Balok",material=currentMaterial,isColorable=isColorable,grR=r,grG=g,grB=b})
+end
+
+local function convertPartToTerrain(part)
+	if not part or not part:IsA("BasePart") then return false end
+	local T=getTerrainObj(); if not T then return false end
+	local matE=materialEnum[currentMaterial] or Enum.Material.Rock
+	local sz,pos=part.Size,part.Position
+	local partShape=detectPartShape(part)
+	pcall(function()
+		if partShape=="ball" then
+			local radius=math.max(sz.X,sz.Y,sz.Z)*0.5; T:FillBall(pos,radius,matE)
+		elseif partShape=="cylinder" then
+			local h=sz.Y; local r=math.max(sz.X,sz.Z)*0.5; T:FillCylinder(CFrame.new(pos),h,r,matE)
+		else T:FillBlock(CFrame.new(pos),sz,matE) end
+		if grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+	local isColorable=colorableMaterials[currentMaterial] and true or false
+	local r,g,b=0,0,0; if isColorable then r,g,b=getActiveColorRGB(currentMaterial) end
+	if not terrainDataByMaterial[currentMaterial] then terrainDataByMaterial[currentMaterial]={} end
+	local savedShape="Balok"
+	if partShape=="ball" then savedShape="Bola" elseif partShape=="cylinder" then savedShape="Silinder" end
+	table.insert(terrainDataByMaterial[currentMaterial],{position=pos,size=sz,shape=savedShape,material=currentMaterial,isColorable=isColorable,grR=r,grG=g,grB=b})
+	part:Destroy(); return true,partShape
+end
+
+local function clearProject()
+	lastBrushPos=nil; lastBrushTime=0; terrainDataByMaterial={}; brushUndoStack={}
+	roadData={}; lastRoadPos=nil; limitReached=false; flatY=nil
+	paintUndoStack={}; paintRedoStack={}; brushRedoStack={}
+	lastEraserPos=nil; fillPointA=nil; fillPending=false
+	flattenY=nil; arcPointA=nil; arcPending=false
+end
+
+-- =====================================================
+-- [V16] F3X FUNCTIONS
+-- =====================================================
+local function f3xClearSelection()
+	for part,sb in pairs(f3xHighlights) do
+		pcall(function() sb:Destroy() end)
+	end
+	f3xHighlights = {}
+	f3xSelected = {}
+end
+
+local function f3xAddHighlight(part)
+	if f3xHighlights[part] then return end
+	local sb = Instance.new("SelectionBox")
+	sb.Adornee = part
+	sb.Color3 = Color3.fromRGB(0,150,255)
+	sb.LineThickness = 0.07
+	sb.SurfaceColor3 = Color3.fromRGB(0,150,255)
+	sb.SurfaceTransparency = 0.85
+	sb.Parent = Workspace
+	f3xHighlights[part] = sb
+	f3xSelected[part] = true
+end
+
+local function f3xRemoveHighlight(part)
+	if f3xHighlights[part] then
+		f3xHighlights[part]:Destroy()
+		f3xHighlights[part] = nil
+	end
+	f3xSelected[part] = nil
+end
+
+local function f3xSelectPart(part, additive)
+	if not part or part:IsA("Terrain") or part.Name=="TB_BrushCursor" or part.Name:find("TB_") then return end
+	if not additive then f3xClearSelection() end
+	if f3xSelected[part] and additive then
+		f3xRemoveHighlight(part)
+	else
+		f3xAddHighlight(part)
+	end
+end
+
+local function f3xDeleteSelected()
+	for part,_ in pairs(f3xSelected) do
+		pcall(function()
+			if f3xHighlights[part] then f3xHighlights[part]:Destroy(); f3xHighlights[part]=nil end
+			part:Destroy()
+		end)
+	end
+	f3xSelected = {}; f3xHighlights = {}
+end
+
+local function f3xMoveSelected(delta)
+	local snapped = Vector3.new(
+		math.floor(delta.X/f3xSnapGrid+0.5)*f3xSnapGrid,
+		math.floor(delta.Y/f3xSnapGrid+0.5)*f3xSnapGrid,
+		math.floor(delta.Z/f3xSnapGrid+0.5)*f3xSnapGrid
+	)
+	for part,_ in pairs(f3xSelected) do
+		pcall(function() part.CFrame = part.CFrame + snapped end)
+	end
+end
+
+local function f3xResizeSelected(axis, delta)
+	for part,_ in pairs(f3xSelected) do
+		pcall(function()
+			local s = part.Size
+			if axis=="X" then part.Size=Vector3.new(math.max(0.2,s.X+delta),s.Y,s.Z)
+			elseif axis=="Y" then part.Size=Vector3.new(s.X,math.max(0.2,s.Y+delta),s.Z)
+			elseif axis=="Z" then part.Size=Vector3.new(s.X,s.Y,math.max(0.2,s.Z+delta))
+			elseif axis=="ALL" then local nd=math.max(0.2,s.X+delta); part.Size=Vector3.new(nd,nd,nd) end
+		end)
+	end
+end
+
+local function f3xRotateSelected(axis, deg)
+	local rad = math.rad(deg)
+	for part,_ in pairs(f3xSelected) do
+		pcall(function()
+			if axis=="X" then part.CFrame = part.CFrame * CFrame.Angles(rad,0,0)
+			elseif axis=="Y" then part.CFrame = part.CFrame * CFrame.Angles(0,rad,0)
+			elseif axis=="Z" then part.CFrame = part.CFrame * CFrame.Angles(0,0,rad) end
+		end)
+	end
+end
+
+local function f3xAnchorToggle()
+	for part,_ in pairs(f3xSelected) do
+		pcall(function() part.Anchored = not part.Anchored end)
+	end
+end
+
+local function f3xLockToggle()
+	for part,_ in pairs(f3xSelected) do
+		pcall(function() part.CanCollide = not part.CanCollide end)
+	end
+end
+
+local function f3xCloneSelected()
+	local newParts = {}
+	for part,_ in pairs(f3xSelected) do
+		pcall(function()
+			local clone = part:Clone()
+			clone.CFrame = part.CFrame + Vector3.new(4,0,0)
+			clone.Parent = part.Parent
+			table.insert(newParts, clone)
+		end)
+	end
+	f3xClearSelection()
+	for _,p in pairs(newParts) do f3xAddHighlight(p) end
+end
+
+local function f3xColorSelected(color, mat)
+	for part,_ in pairs(f3xSelected) do
+		pcall(function()
+			part.Color = color
+			if mat then part.Material = mat end
+		end)
+	end
+end
+
+local function f3xGetSelectionInfo()
+	local count = 0
+	local name = "-"
+	local pos = "-"
+	local sz = "-"
+	for part,_ in pairs(f3xSelected) do
+		count = count + 1
+		name = part.Name
+		pos = math.floor(part.Position.X)..","..math.floor(part.Position.Y)..","..math.floor(part.Position.Z)
+		sz = math.floor(part.Size.X*10)/10 .."x"..math.floor(part.Size.Y*10)/10 .."x"..math.floor(part.Size.Z*10)/10
+	end
+	if count > 1 then name = count.." parts" end
+	return name, pos, sz
+end
+
+-- =====================================================
+-- [V16] ARC / DOME TERRAIN TOOLS
+-- =====================================================
+local function doArcDome(pos)
+	local T=getTerrainObj(); if not T then return end
+	local matE=materialEnum[currentMaterial] or Enum.Material.Rock
+	local r=math.max(width,height,depth)*0.5
+	pcall(function()
+		T:FillBall(pos, r*2, matE)
+		local c=customMatColors[currentMaterial]
+		if c then T:SetMaterialColor(matE,c)
+		elseif grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+end
+
+local function doArcWall(posA, posB)
+	local T=getTerrainObj(); if not T then return end
+	local matE=materialEnum[currentMaterial] or Enum.Material.Rock
+	local dist=(posB-posA).Magnitude
+	local steps=math.max(4, math.floor(dist/(math.max(width,depth)*0.5)))
+	local r=math.max(width,depth)*0.5
+	local midY=(posA.Y+posB.Y)*0.5 + dist*0.3  -- kontrol puncak arc
+	pcall(function()
+		for i=0,steps do
+			local t=i/steps
+			-- Quadratic bezier curve
+			local bx=posA.X*(1-t)^2 + (posA.X+posB.X)*0.5*2*t*(1-t) + posB.X*t^2
+			local by=posA.Y*(1-t)^2 + midY*2*t*(1-t) + posB.Y*t^2
+			local bz=posA.Z*(1-t)^2 + (posA.Z+posB.Z)*0.5*2*t*(1-t) + posB.Z*t^2
+			T:FillBall(Vector3.new(bx,by,bz), r, matE)
+		end
+		local c=customMatColors[currentMaterial]
+		if c then T:SetMaterialColor(matE,c)
+		elseif grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+end
+
+local function doTrench(posA, posB)
+	local T=getTerrainObj(); if not T then return end
+	local dist=(posB-posA).Magnitude
+	local dir=(posB-posA).Unit
+	local mid=(posA+posB)*0.5
+	local cf=CFrame.new(mid, posB)
+	-- Buat rotasi menghadap arah trench
+	pcall(function()
+		T:FillBlock(cf, Vector3.new(width, height, dist), Enum.Material.Air)
+	end)
+end
+
+local function doRamp(posA, posB)
+	local T=getTerrainObj(); if not T then return end
+	local matE=materialEnum[currentMaterial] or Enum.Material.Rock
+	local dist=(posB-posA).Magnitude
+	local steps=math.max(4, math.floor(dist/(math.max(width,depth)*0.4)))
+	pcall(function()
+		for i=0,steps do
+			local t=i/steps
+			local px=posA.X+(posB.X-posA.X)*t
+			local py=posA.Y+(posB.Y-posA.Y)*t
+			local pz=posA.Z+(posB.Z-posA.Z)*t
+			local blockH=math.max(4, (i+1)*2)
+			T:FillBlock(CFrame.new(px,py-blockH*0.5,pz), Vector3.new(width,blockH,depth), matE)
+		end
+		local c=customMatColors[currentMaterial]
+		if c then T:SetMaterialColor(matE,c)
+		elseif grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+end
+
+-- =====================================================
+-- [V15] SMOOTH MODE
+-- Halusin terrain dengan FillBall kecil berulang
+-- =====================================================
+local function smoothTerrain(pos)
+	local T=getTerrainObj(); if not T then return end
+	local t=tick(); if t-lastSmoothTime<brushCooldown then return end
+	if lastBrushPos and (pos-lastBrushPos).Magnitude<(math.min(width,height,depth)*0.3) then return end
+	lastSmoothTime=t; lastBrushPos=pos
+	local radius=math.max(width,height,depth)*0.5
+	-- Smooth: baca voxel area, tulis kembali dengan interpolasi
+	-- Implementasi: fill beberapa bola kecil overlap untuk efek smooth
+	local sub=math.max(2, math.floor(radius/4))
+	pcall(function()
+		local snap=radius*2
+		local region=Region3.new(pos-Vector3.new(snap,snap,snap), pos+Vector3.new(snap,snap,snap)):ExpandToGrid(4)
+		local occ,mat=T:ReadVoxels(region,4)
+		local sx,sy,sz=occ.Size.X,occ.Size.Y,occ.Size.Z
+		-- Simple blur: rata-rata occupancy dari tetangga
+		local newOcc={}
+		for x=1,sx do
+			newOcc[x]={}
+			for y=1,sy do
+				newOcc[x][y]={}
+				for z=1,sz do
+					local sum=0; local count=0
+					for dx=-1,1 do for dy=-1,1 do for dz=-1,1 do
+						local nx,ny,nz=x+dx,y+dy,z+dz
+						if nx>=1 and nx<=sx and ny>=1 and ny<=sy and nz>=1 and nz<=sz then
+							sum=sum+occ[nx][ny][nz]; count=count+1
+						end
+					end end end
+					newOcc[x][y][z]=sum/count
+				end
+			end
+		end
+		T:WriteVoxels(region,4,newOcc,mat)
+	end)
+end
+
+-- =====================================================
+-- [V15] FLATTEN MODE
+-- Ratakan terrain ke Y target
+-- =====================================================
+local function flattenTerrain(pos)
+	local T=getTerrainObj(); if not T then return end
+	local t=tick(); if t-lastBrushTime<brushCooldown then return end
+	if lastBrushPos and (pos-lastBrushPos).Magnitude<(math.min(width,height,depth)*0.3) then return end
+	lastBrushTime=t; lastBrushPos=pos
+	-- Set Y target saat pertama kali klik
+	if not flattenY then flattenY=math.floor(pos.Y/4+0.5)*4 end
+	local matE=materialEnum[currentMaterial] or Enum.Material.Grass
+	local hw=width*0.5; local hd=depth*0.5; local fillH=math.abs(pos.Y-flattenY)+height
+	-- Area horizontal di Y target
+	local centerFlat=Vector3.new(pos.X, flattenY, pos.Z)
+	local flatSize=Vector3.new(width, 4, depth)
+	pcall(function()
+		-- Hapus yang di atas target Y
+		local eraseTop=Vector3.new(pos.X, flattenY+fillH*0.5+2, pos.Z)
+		local eraseSize=Vector3.new(width, fillH, depth)
+		T:FillBlock(CFrame.new(eraseTop), eraseSize, Enum.Material.Air)
+		-- Isi yang di bawah target Y
+		T:FillBlock(CFrame.new(centerFlat), flatSize, matE)
+		local c=customMatColors[currentMaterial]
+		if c then T:SetMaterialColor(matE,c)
+		elseif grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+		elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+	end)
+end
+
+-- =====================================================
+-- [V15] RAISE / LOWER (Sculpt)
+-- =====================================================
+local function sculptTerrain(pos, isRaise)
+	local T=getTerrainObj(); if not T then return end
+	local t=tick(); if t-lastSculptTime<sculptCooldown then return end
+	if lastBrushPos and (pos-lastBrushPos).Magnitude<(math.min(width,height,depth)*0.3) then return end
+	lastSculptTime=t; lastBrushPos=pos
+	local radius=math.max(width,height,depth)*0.5
+	local matE=materialEnum[currentMaterial] or Enum.Material.Grass
+	if isRaise then
+		-- Raise: tambah material ke atas
+		local raisePos=Vector3.new(pos.X, pos.Y+height*0.5, pos.Z)
+		pcall(function()
+			T:FillBall(raisePos, radius, matE)
+			local c=customMatColors[currentMaterial]
+			if c then T:SetMaterialColor(matE,c)
+			elseif grassOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,grassColors[currentGrassColorIndex].color)
+			elseif groundOnlyMaterials[currentMaterial] then T:SetMaterialColor(matE,groundColors[currentGroundColorIndex].color) end
+		end)
+		-- Tambah ke data
+		if getTotalTerrainCount()<TERRAIN_LIMIT then
+			if not terrainDataByMaterial[currentMaterial] then terrainDataByMaterial[currentMaterial]={} end
+			local isColorable=colorableMaterials[currentMaterial] and true or false
+			local r,g,b=0,0,0; if isColorable then r,g,b=getActiveColorRGB(currentMaterial) end
+			table.insert(terrainDataByMaterial[currentMaterial],{position=raisePos,size=Vector3.new(radius*2,radius*2,radius*2),shape="Bola",material=currentMaterial,isColorable=isColorable,grR=r,grG=g,grB=b})
+			table.insert(brushUndoStack,{matName=currentMaterial,index=#terrainDataByMaterial[currentMaterial]})
+			clampHistoryStack(brushUndoStack); brushRedoStack={}
+		end
+	else
+		-- Lower: hapus material (gali ke bawah)
+		local lowerPos=Vector3.new(pos.X, pos.Y-height*0.3, pos.Z)
+		pcall(function()
+			T:FillBall(lowerPos, radius, Enum.Material.Air)
+		end)
+	end
+	updateUndoRedoBtns()
+end
+
+-- =====================================================
+-- [V15] WORLD GRID
+-- Tampilkan garis grid di dunia sebagai panduan
+-- =====================================================
+local GRID_RANGE  = 200  -- stud radius grid
+local GRID_STEP   = 8    -- interval grid
+
+local function buildWorldGrid()
+	-- Hapus grid lama
+	for _,p in pairs(gridObjects) do pcall(function() p:Destroy() end) end
+	gridObjects={}
+	local T=getTerrainObj(); if not T then return end
+	local cam=Workspace.CurrentCamera
+	local origin=cam.CFrame.Position
+	local baseX=math.floor(origin.X/GRID_STEP)*GRID_STEP
+	local baseZ=math.floor(origin.Z/GRID_STEP)*GRID_STEP
+	local baseY=math.floor(origin.Y/GRID_STEP)*GRID_STEP
+	local gridFolder=Instance.new("Folder"); gridFolder.Name="TB_WorldGrid"; gridFolder.Parent=Workspace
+	table.insert(gridObjects,gridFolder)
+	local count=0
+	local function makeLine(p1,p2)
+		if count>300 then return end -- limit objek
+		count=count+1
+		local mid=(p1+p2)*0.5; local len=(p2-p1).Magnitude
+		local dir=(p2-p1).Unit
+		local p=Instance.new("Part",gridFolder)
+		p.Anchored=true; p.CanCollide=false; p.CastShadow=false
+		p.Size=Vector3.new(0.05,0.05,len)
+		p.CFrame=CFrame.new(mid,mid+dir)*CFrame.Angles(0,0,0)
+		p.Material=Enum.Material.Neon; p.Color=Color3.fromRGB(80,120,200)
+		p.Transparency=0.5
+	end
+	local steps=math.floor(GRID_RANGE/GRID_STEP)
+	for i=-steps,steps do
+		local x=baseX+i*GRID_STEP
+		makeLine(Vector3.new(x,baseY,baseZ-GRID_RANGE),Vector3.new(x,baseY,baseZ+GRID_RANGE))
+	end
+	for i=-steps,steps do
+		local z=baseZ+i*GRID_STEP
+		makeLine(Vector3.new(baseX-GRID_RANGE,baseY,z),Vector3.new(baseX+GRID_RANGE,baseY,z))
+	end
+end
+
+local function removeWorldGrid()
+	for _,p in pairs(gridObjects) do pcall(function() p:Destroy() end) end
+	gridObjects={}
+end
+
+-- =====================================================
+-- [V15] PRESET BIOME
+-- =====================================================
+local biomePresets = {
+	{name="[grass] Padang", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy,cz),Vector3.new(120,8,120),m)
+	end},
+	{name="[hill] Bukit", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(100,8,100),m)
+		T:FillBall(Vector3.new(cx,cy+10,cz),28,m)
+		T:FillBall(Vector3.new(cx-30,cy+4,cz+20),18,m)
+		T:FillBall(Vector3.new(cx+25,cy+6,cz-15),20,m)
+	end},
+	{name="[wave] Danau", fn=function(T,cx,cy,cz,m)
+		-- Pinggiran tanah
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(120,8,120),m)
+		-- Cekungan danau (hapus tengah)
+		T:FillBall(Vector3.new(cx,cy,cz),30,Enum.Material.Air)
+		-- Isi air
+		T:FillBall(Vector3.new(cx,cy-2,cz),28,Enum.Material.Water)
+	end},
+	{name="[beach] Pantai", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(120,8,120),Enum.Material.Sand)
+		T:FillBlock(CFrame.new(cx-30,cy-4,cz),Vector3.new(60,8,120),Enum.Material.Water)
+		T:FillBall(Vector3.new(cx+40,cy+8,cz-10),15,Enum.Material.Sand)
+		T:FillBall(Vector3.new(cx+35,cy+5,cz+20),12,Enum.Material.Sand)
+	end},
+	{name="[volcano] Vulkanik", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(120,8,120),Enum.Material.Basalt)
+		T:FillBall(Vector3.new(cx,cy+20,cz),35,Enum.Material.Basalt)
+		-- Kawah atas
+		T:FillBall(Vector3.new(cx,cy+50,cz),14,Enum.Material.Air)
+		-- Lava
+		T:FillBall(Vector3.new(cx,cy+44,cz),10,Enum.Material.CrackedLava)
+		T:FillBall(Vector3.new(cx-50,cy+4,cz+30),12,Enum.Material.Basalt)
+	end},
+	{name="[snow] Arktik", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(140,8,140),Enum.Material.Snow)
+		T:FillBall(Vector3.new(cx,cy+10,cz),30,Enum.Material.Snow)
+		T:FillBall(Vector3.new(cx-40,cy+5,cz),18,Enum.Material.Ice)
+		T:FillBall(Vector3.new(cx+35,cy+4,cz-25),15,Enum.Material.Glacier)
+	end},
+	{name="[tree] Hutan", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(120,8,120),Enum.Material.Grass)
+		-- Beberapa bukit kecil
+		for _,v in ipairs({{0,6,0},{-35,4,-30},{30,5,35},{-20,3,45}}) do
+			T:FillBall(Vector3.new(cx+v[1],cy+v[2],cz+v[3]),math.random(10,18),Enum.Material.Grass)
+		end
+		T:SetMaterialColor(Enum.Material.Grass,grassColors[currentGrassColorIndex].color)
+	end},
+	{name="[desert] Gurun", fn=function(T,cx,cy,cz,m)
+		T:FillBlock(CFrame.new(cx,cy-4,cz),Vector3.new(140,8,140),Enum.Material.Sand)
+		T:FillBall(Vector3.new(cx+20,cy+6,cz),20,Enum.Material.Sand)
+		T:FillBall(Vector3.new(cx-30,cy+4,cz+25),15,Enum.Material.Sand)
+		T:FillBall(Vector3.new(cx+10,cy+3,cz-35),12,Enum.Material.Sand)
+	end},
+}
+
+local function applyBiome(biome)
+	local T=getTerrainObj(); if not T then return end
+	local cam=Workspace.CurrentCamera
+	local pos=cam.CFrame.Position
+	local cx=math.floor(pos.X/4+0.5)*4
+	local cy=math.floor(pos.Y/4+0.5)*4 - 20
+	local cz=math.floor(pos.Z/4+0.5)*4
+	local matE=materialEnum[currentMaterial] or Enum.Material.Grass
+	pcall(function()
+		biome.fn(T,cx,cy,cz,matE)
+	end)
+end
+
+-- =====================================================
+-- [V15] COLOR PICKER PANEL (semua material)
+-- =====================================================
+-- Forward declare, panel dibuat setelah main panel
+local colorPickerPanel
+local function openColorPicker(matName) end  -- forward
+
+local function saveGrassColorPersistent()
+	local config=Workspace:FindFirstChild("TerrainBuilderConfig") or Instance.new("Configuration")
+	config.Name="TerrainBuilderConfig"; config.Parent=Workspace
+	local function setVal(name,cls,val) local v=config:FindFirstChild(name) or Instance.new(cls); v.Name=name; v.Value=val; v.Parent=config end
+	setVal("GrassColorIndex","IntValue",currentGrassColorIndex)
+	local T=getTerrainObj()
+	if T then T:SetMaterialColor(Enum.Material.Grass,grassColors[currentGrassColorIndex].color); T:SetMaterialColor(Enum.Material.LeafyGrass,grassColors[currentGrassColorIndex].color) end
+end
+
+local function loadGrassColorPersistent()
+	local config=Workspace:FindFirstChild("TerrainBuilderConfig")
+	if config then local cv=config:FindFirstChild("GrassColorIndex"); if cv and grassColors[cv.Value] then currentGrassColorIndex=cv.Value; return true end end
+	return false
+end
+
+-- =====================================================
+-- SCRIPT GENERATOR
+-- =====================================================
+local function generateScript()
+	local allData,totalData={},0
+	for _,list in pairs(terrainDataByMaterial) do for _,d in ipairs(list) do table.insert(allData,d); totalData=totalData+1 end end
+	for _,d in ipairs(roadData) do table.insert(allData,d); totalData=totalData+1 end
+	if totalData==0 then return nil end
+	local L={}
+	table.insert(L,"--[[ TERRAIN BUILDER V16 | Pemilik: SYGKMUNII | Remake By: Zeyy | GRATIS - JANGAN DIJUAL ]]")
+	table.insert(L,"local T=workspace.Terrain")
+	table.insert(L,"local M={[1]=Enum.Material.Grass,[2]=Enum.Material.Ground,[3]=Enum.Material.Mud,")
+	table.insert(L,"[4]=Enum.Material.Sand,[5]=Enum.Material.Snow,[6]=Enum.Material.LeafyGrass,")
+	table.insert(L,"[7]=Enum.Material.Rock,[8]=Enum.Material.Slate,[9]=Enum.Material.Basalt,")
+	table.insert(L,"[10]=Enum.Material.Cobblestone,[11]=Enum.Material.Granite,[12]=Enum.Material.Limestone,")
+	table.insert(L,"[13]=Enum.Material.Pavement,[14]=Enum.Material.Salt,[15]=Enum.Material.CrackedLava,")
+	table.insert(L,"[16]=Enum.Material.Marble,[17]=Enum.Material.Water,[18]=Enum.Material.Ice,[19]=Enum.Material.Glacier}")
+	local colorSet={}
+	table.insert(L,"local D={")
+	for i,e in ipairs(allData) do
+		local comma=i<#allData and "," or ""
+		local mn=materialToNumber[e.material] or 1
+		local sn=(e.shape=="Balok" and 1) or (e.shape=="Bola" and 2) or (e.shape=="Silinder" and 4) or 1
+		if e.isColorable and not colorSet[mn] then colorSet[mn]={r=e.grR,g=e.grG,b=e.grB} end
+		table.insert(L,string.format("{%d,%d,%d,%d,%d,%d,%d,%d}%s",
+			math.floor(e.position.X+0.5),math.floor(e.position.Y+0.5),math.floor(e.position.Z+0.5),
+			math.floor(e.size.X+0.5),math.floor(e.size.Y+0.5),math.floor(e.size.Z+0.5),mn,sn,comma))
+	end
+	table.insert(L,"}")
+	if next(colorSet) then for mn,c in pairs(colorSet) do table.insert(L,string.format("T:SetMaterialColor(M[%d],Color3.fromRGB(%d,%d,%d))",mn,c.r,c.g,c.b)) end end
+	table.insert(L,"for i,d in ipairs(D) do")
+	table.insert(L," local m=M[d[7]]; local p=Vector3.new(d[1],d[2],d[3]); local s=Vector3.new(d[4],d[5],d[6])")
+	table.insert(L," if d[8]==2 then T:FillBall(p,s.X/2,m)")
+	table.insert(L," elseif d[8]==4 then T:FillCylinder(CFrame.new(p),s.Y,math.max(s.X,s.Z)*0.5,m)")
+	table.insert(L," else T:FillBlock(CFrame.new(p),s,m) end")
+	table.insert(L," if i%50==0 then task.wait() end")
+	table.insert(L,"end")
+	table.insert(L,"print('[TB V16] Done! "..totalData.." terrain | SYGKMUNII | Remake By Zeyy')")
+	return table.concat(L,"\n")
+end
+
+-- =====================================================
+-- UI HELPERS
+-- =====================================================
+local function corner(inst,r) Instance.new("UICorner",inst).CornerRadius=UDim.new(0,r or 8) end
+
+local function mkBtn(parent,name,pos,text,w,h,color)
+	local btn=Instance.new("TextButton"); btn.Name=name; btn.Size=UDim2.new(0,w or IW,0,h or ROW_H); btn.Position=pos
+	btn.Text=text; btn.BackgroundColor3=color or Color3.fromRGB(50,50,60); btn.TextColor3=Color3.new(1,1,1)
+	btn.Font=BTN_FONT; btn.TextSize=FONT_SIZE; btn.BorderSizePixel=0; btn.AutoButtonColor=false; btn.ZIndex=10; btn.Parent=parent
+	corner(btn,6); return btn
+end
+
+local function mkLbl(parent,name,pos,text,w,h)
+	local lbl=Instance.new("TextLabel"); lbl.Name=name; lbl.Size=UDim2.new(0,w or 60,0,h or ROW_H); lbl.Position=pos
+	lbl.Text=text; lbl.BackgroundTransparency=1; lbl.TextColor3=Color3.fromRGB(200,200,200)
+	lbl.Font=Enum.Font.GothamSemibold; lbl.TextSize=FONT_SIZE; lbl.TextXAlignment=Enum.TextXAlignment.Left
+	lbl.ZIndex=10; lbl.Parent=parent; return lbl
+end
+
+local function mkSep(parent,yPos)
+	local s=Instance.new("Frame"); s.Size=UDim2.new(0,IW,0,1); s.Position=UDim2.new(0,PAD,0,yPos)
+	s.BackgroundColor3=Color3.fromRGB(55,55,70); s.BorderSizePixel=0; s.ZIndex=10; s.Parent=parent
+end
+
+-- =====================================================
+-- PANEL UTAMA
+-- =====================================================
+local pluginFrame=Instance.new("Frame"); pluginFrame.Name="TerrainBuilderPanel"
+pluginFrame.Size=UDim2.new(0,PANEL_W,0,PANEL_H); pluginFrame.Position=UDim2.new(0,90,0.5,-(PANEL_H/2))
+pluginFrame.BackgroundColor3=Color3.fromRGB(22,22,28); pluginFrame.BorderSizePixel=0
+pluginFrame.Active=true; pluginFrame.ClipsDescendants=true; pluginFrame.ZIndex=10; pluginFrame.Parent=screenGui; corner(pluginFrame,12)
+
+local titleBar=Instance.new("Frame"); titleBar.Size=UDim2.new(1,0,0,34); titleBar.BackgroundColor3=Color3.fromRGB(30,30,44)
+titleBar.BorderSizePixel=0; titleBar.ZIndex=11; titleBar.Parent=pluginFrame; corner(titleBar,12)
+makeDraggable(pluginFrame,titleBar)
+
+local titleLabel=Instance.new("TextLabel"); titleLabel.Size=UDim2.new(1,-8,0,34); titleLabel.Position=UDim2.new(0,10,0,0)
+titleLabel.BackgroundTransparency=1
+-- [V12] Judul: Remake By Zeyy
+titleLabel.Text="[build] Terrain Builder V16  .  Remake By Zeyy"
+titleLabel.TextColor3=Color3.fromRGB(255,255,255); titleLabel.Font=Enum.Font.GothamBold
+titleLabel.TextSize=15; titleLabel.TextXAlignment=Enum.TextXAlignment.Left; titleLabel.ZIndex=11; titleLabel.Parent=titleBar
+
+local TITLE_H=34
+local scrollFrame=Instance.new("ScrollingFrame"); scrollFrame.Size=UDim2.new(1,0,0,PANEL_H-TITLE_H)
+scrollFrame.Position=UDim2.new(0,0,0,TITLE_H); scrollFrame.BackgroundTransparency=1; scrollFrame.BorderSizePixel=0
+scrollFrame.ScrollBarThickness=5; scrollFrame.ScrollBarImageColor3=Color3.fromRGB(90,90,110); scrollFrame.ZIndex=10; scrollFrame.Parent=pluginFrame
+
+-- -- Isi scroll --------------------------------------
+local CY=7
+local LBL_W=68
+local BTN_W=IW-LBL_W-2
+
+mkLbl(scrollFrame,"MatLabel",UDim2.new(0,PAD,0,CY),"Material:",LBL_W,ROW_H)
+local matBtn=mkBtn(scrollFrame,"MaterialBtn",UDim2.new(0,PAD+LBL_W+2,0,CY),"Rumput",BTN_W,ROW_H,Color3.fromRGB(55,75,55))
+CY=CY+ROW_H+ROW_G
+
+mkLbl(scrollFrame,"ShapeLabel",UDim2.new(0,PAD,0,CY),"Bentuk:",LBL_W,ROW_H)
+local shapeBtn=mkBtn(scrollFrame,"ShapeBtn",UDim2.new(0,PAD+LBL_W+2,0,CY),currentShape,BTN_W,ROW_H,Color3.fromRGB(55,55,80))
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- Warna Grass
+local ARROW=28; local CNAME_W=IW-LBL_W-ARROW*2-8
+mkLbl(scrollFrame,"GrassLabel",UDim2.new(0,PAD,0,CY),"[plant] Grass:",LBL_W,ROW_H)
+local grassColorBtn=mkBtn(scrollFrame,"GrassColorBtn",UDim2.new(0,PAD+LBL_W+2,0,CY),grassColors[currentGrassColorIndex].name,CNAME_W,ROW_H,grassColors[currentGrassColorIndex].color)
+local grassPrevBtn=mkBtn(scrollFrame,"GrassPrev",UDim2.new(0,PAD+LBL_W+2+CNAME_W+2,0,CY),"<",ARROW,ROW_H)
+local grassNextBtn=mkBtn(scrollFrame,"GrassNext",UDim2.new(0,PAD+LBL_W+2+CNAME_W+2+ARROW+2,0,CY),"[play]",ARROW,ROW_H)
+CY=CY+ROW_H+ROW_G
+
+-- Warna Ground
+mkLbl(scrollFrame,"GroundLabel",UDim2.new(0,PAD,0,CY),"[square] Tanah:",LBL_W,ROW_H)
+local groundColorBtn=mkBtn(scrollFrame,"GroundColorBtn",UDim2.new(0,PAD+LBL_W+2,0,CY),groundColors[currentGroundColorIndex].name,CNAME_W,ROW_H,groundColors[currentGroundColorIndex].color)
+local groundPrevBtn=mkBtn(scrollFrame,"GroundPrev",UDim2.new(0,PAD+LBL_W+2+CNAME_W+2,0,CY),"<",ARROW,ROW_H)
+local groundNextBtn=mkBtn(scrollFrame,"GroundNext",UDim2.new(0,PAD+LBL_W+2+CNAME_W+2+ARROW+2,0,CY),"[play]",ARROW,ROW_H)
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- =====================================================
+-- [V12] SIZE GROUP: TextBox + tombol +/-
+-- Layout per dimensi: [Label] [-] [TextBox] [+]
+-- =====================================================
+local SIZE_LBL_W  = 22   -- "L:" dll
+local SIZE_BTN_W  = 30   -- tombol - dan +
+local SIZE_PAD    = 3     -- jarak antar elemen
+-- Hitung lebar TextBox agar 3 group muat dalam IW
+-- IW = 3*(LBL+BTN+TBX+BTN + PAD*3) -> selesaikan
+local GRPW        = math.floor(IW/3)
+local SIZE_TBX_W  = GRPW - SIZE_LBL_W - SIZE_BTN_W*2 - SIZE_PAD*3
+
+-- Forward declare labels size agar bisa diakses di event
+local widthLabel, heightLabel, depthLabel
+local widthTextBox, heightTextBox, depthTextBox
+
+local function makeSizeGroup(lbl, xOff, initVal)
+	local x = PAD + xOff
+	-- Label
+	local lbEl = mkLbl(scrollFrame, lbl.."SzLbl", UDim2.new(0,x,0,CY), lbl..":", SIZE_LBL_W, ROW_H)
+	x = x + SIZE_LBL_W + SIZE_PAD
+	-- Tombol -
+	local minusBtn = mkBtn(scrollFrame, lbl.."SzM", UDim2.new(0,x,0,CY), "-", SIZE_BTN_W, ROW_H, Color3.fromRGB(100,40,40))
+	x = x + SIZE_BTN_W + SIZE_PAD
+	-- TextBox (bisa diketik)
+	local tb = Instance.new("TextBox")
+	tb.Name = lbl.."SzBox"; tb.Size = UDim2.new(0,SIZE_TBX_W,0,ROW_H); tb.Position = UDim2.new(0,x,0,CY)
+	tb.BackgroundColor3 = Color3.fromRGB(35,35,45); tb.BorderSizePixel = 0
+	tb.Text = tostring(initVal); tb.TextColor3 = Color3.fromRGB(255,255,255)
+	tb.Font = Enum.Font.GothamBold; tb.TextSize = FONT_SIZE; tb.ClearTextOnFocus = false
+	tb.ZIndex = 10; tb.Parent = scrollFrame; corner(tb, 5)
+	-- Stroke biar kelihatan kotak input
+	do local s=Instance.new("UIStroke",tb); s.Color=Color3.fromRGB(70,70,100); s.Thickness=1.5 end
+	x = x + SIZE_TBX_W + SIZE_PAD
+	-- Tombol +
+	local plusBtn = mkBtn(scrollFrame, lbl.."SzP", UDim2.new(0,x,0,CY), "+", SIZE_BTN_W, ROW_H, Color3.fromRGB(30,100,40))
+	return minusBtn, tb, plusBtn
+end
+
+local widthMinus, widthBox, widthPlus    = makeSizeGroup("L", 0,      width)
+local heightMinus, heightBox, heightPlus = makeSizeGroup("T", GRPW,   height)
+local depthMinus, depthBox, depthPlus    = makeSizeGroup("D", GRPW*2, depth)
+
+-- Helper update ukuran dari value
+local function applyWidth(v)
+	width  = math.clamp(v, 2, 200)
+	widthBox.Text  = tostring(width)
+	currentBlockSize = Vector3.new(width,height,depth)
+	updateBrushCursorSize()
+end
+local function applyHeight(v)
+	height = math.clamp(v, 2, 200)
+	heightBox.Text = tostring(height)
+	currentBlockSize = Vector3.new(width,height,depth)
+	updateBrushCursorSize()
+end
+local function applyDepth(v)
+	depth  = math.clamp(v, 2, 200)
+	depthBox.Text  = tostring(depth)
+	currentBlockSize = Vector3.new(width,height,depth)
+	updateBrushCursorSize()
+end
+
+-- TextBox: validasi saat focus hilang (FocusLost)
+widthBox.FocusLost:Connect(function()
+	local v = tonumber(widthBox.Text); if v then applyWidth(math.floor(v)) else widthBox.Text=tostring(width) end
+end)
+heightBox.FocusLost:Connect(function()
+	local v = tonumber(heightBox.Text); if v then applyHeight(math.floor(v)) else heightBox.Text=tostring(height) end
+end)
+depthBox.FocusLost:Connect(function()
+	local v = tonumber(depthBox.Text); if v then applyDepth(math.floor(v)) else depthBox.Text=tostring(depth) end
+end)
+
+-- Hanya angka yang boleh diketik (filter non-numeric live)
+local function filterNumeric(tb, varGet)
+	tb:GetPropertyChangedSignal("Text"):Connect(function()
+		local cleaned = tb.Text:match("^%d*") or ""
+		if cleaned ~= tb.Text then tb.Text = cleaned end
+	end)
+end
+filterNumeric(widthBox); filterNumeric(heightBox); filterNumeric(depthBox)
+
+-- Tombol + / -
+widthPlus.MouseButton1Click:Connect(function()  applyWidth(width+2) end)
+widthMinus.MouseButton1Click:Connect(function() applyWidth(width-2) end)
+heightPlus.MouseButton1Click:Connect(function() applyHeight(height+2) end)
+heightMinus.MouseButton1Click:Connect(function() applyHeight(height-2) end)
+depthPlus.MouseButton1Click:Connect(function()  applyDepth(depth+2) end)
+depthMinus.MouseButton1Click:Connect(function() applyDepth(depth-2) end)
+
+CY = CY + ROW_H + ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+local HALF=math.floor(IW/2)-2
+
+-- Baris 1: Tunnel + Jalan
+local tunnelBtn   =mkBtn(scrollFrame,"TunnelBtn",UDim2.new(0,PAD,0,CY),"[hole] Gali: OFF",HALF,ROW_H,Color3.fromRGB(70,70,110))
+local roadModeBtn =mkBtn(scrollFrame,"RoadModeBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[road] Jalan: OFF",HALF,ROW_H,Color3.fromRGB(80,65,30))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 2: Brush + Paint
+brushTerrainOnlyBtn=mkBtn(scrollFrame,"BrushBtn",UDim2.new(0,PAD,0,CY),"[mountain] BRUSH: OFF",HALF,ROW_H,Color3.fromRGB(70,55,100))
+local paintModeBtn =mkBtn(scrollFrame,"PaintBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[color] PAINT: OFF",HALF,ROW_H,Color3.fromRGB(60,80,100))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 3: TAP + Fill
+tapModeBtn=mkBtn(scrollFrame,"TapBtn",UDim2.new(0,PAD,0,CY),"[tap] TAP: OFF",HALF,ROW_H,Color3.fromRGB(60,90,70))
+local fillModeBtn=mkBtn(scrollFrame,"FillBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[fill] FILL: OFF",HALF,ROW_H,Color3.fromRGB(50,80,110))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 4: [V15] Raise + Lower
+local raiseModeBtn=mkBtn(scrollFrame,"RaiseBtn",UDim2.new(0,PAD,0,CY),"[hill] RAISE: OFF",HALF,ROW_H,Color3.fromRGB(60,85,55))
+local lowerModeBtn=mkBtn(scrollFrame,"LowerBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[down] LOWER: OFF",HALF,ROW_H,Color3.fromRGB(55,70,90))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 5: [V15] Smooth + Flatten
+local smoothModeBtn =mkBtn(scrollFrame,"SmoothBtn",UDim2.new(0,PAD,0,CY),"[brush] SMOOTH: OFF",HALF,ROW_H,Color3.fromRGB(70,80,95))
+local flattenModeBtn=mkBtn(scrollFrame,"FlattenBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[ruler] FLATTEN: OFF",HALF,ROW_H,Color3.fromRGB(60,85,75))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 6: Flat + Part->Terrain
+local flatBtn         =mkBtn(scrollFrame,"FlatBtn",UDim2.new(0,PAD,0,CY),"[lock] Y-LOCK: OFF",HALF,ROW_H,Color3.fromRGB(55,85,70))
+local partToTerrainBtn=mkBtn(scrollFrame,"PartToTerrain",UDim2.new(0,PAD+HALF+4,0,CY),"[brick] Part->Terrain",HALF,ROW_H,Color3.fromRGB(80,60,90))
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- Baris 7: [V15] Preset Biome (full lebar, buka sub-panel)
+local biomeBtn=mkBtn(scrollFrame,"BiomeBtn",UDim2.new(0,PAD,0,CY),"[world] PRESET BIOME",IW,ROW_H,Color3.fromRGB(40,90,60))
+CY=CY+ROW_H+ROW_G
+
+-- Baris 8: [V15] World Grid + Color Picker
+local gridBtn       =mkBtn(scrollFrame,"GridBtn",UDim2.new(0,PAD,0,CY),"[measure] GRID: OFF",HALF,ROW_H,Color3.fromRGB(45,65,90))
+local colorPickerBtn=mkBtn(scrollFrame,"ColorPickerBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[color] WARNA MAT",HALF,ROW_H,Color3.fromRGB(75,45,85))
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- Baris 9: Undo + Redo
+local THIRD=math.floor(IW/2)-2
+local undoBtn=mkBtn(scrollFrame,"UndoBtn",UDim2.new(0,PAD,0,CY),"[undo] UNDO  [0]",THIRD,ROW_H,Color3.fromRGB(90,65,30))
+local redoBtn=mkBtn(scrollFrame,"RedoBtn",UDim2.new(0,PAD+THIRD+4,0,CY),"[redo] REDO  [0]",THIRD,ROW_H,Color3.fromRGB(30,65,90))
+CY=CY+ROW_H+ROW_G
+
+-- Shortcut hint
+local hintLbl=Instance.new("TextLabel"); hintLbl.Size=UDim2.new(0,IW,0,22)
+hintLbl.Position=UDim2.new(0,PAD,0,CY); hintLbl.BackgroundTransparency=1
+hintLbl.Text="Ctrl+Z Undo  |  Ctrl+Y / Ctrl+Shift+Z Redo"
+hintLbl.TextColor3=Color3.fromRGB(130,130,160); hintLbl.Font=Enum.Font.Gotham
+hintLbl.TextSize=11; hintLbl.ZIndex=10; hintLbl.Parent=scrollFrame
+CY=CY+22+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- [V16] F3X Tools + Arc Tools buttons
+local f3xPanelBtn=mkBtn(scrollFrame,"F3XPanelBtn",UDim2.new(0,PAD,0,CY),"[tool] F3X TOOLS",HALF,ROW_H,Color3.fromRGB(30,60,90))
+local arcPanelBtn=mkBtn(scrollFrame,"ArcPanelBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[wave] ARC/DOME",HALF,ROW_H,Color3.fromRGB(30,60,55))
+CY=CY+ROW_H+ROW_G
+
+-- [V16] Brush Cursor toggle
+local brushCursorBtn=mkBtn(scrollFrame,"BrushCursorBtn",UDim2.new(0,PAD,0,CY),"[target] BRUSH CURSOR: ON",IW,ROW_H,Color3.fromRGB(50,80,60))
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- Indicator UI (legacy, opsional)
+local indToggleBtn=mkBtn(scrollFrame,"IndToggle",UDim2.new(0,PAD,0,CY),"[circle] Indicator UI: OFF",HALF,ROW_H,Color3.fromRGB(40,40,70))
+local indModeBtn  =mkBtn(scrollFrame,"IndMode",UDim2.new(0,PAD+HALF+4,0,CY),"Mode: CROSSHAIR",HALF,ROW_H,Color3.fromRGB(55,55,90))
+CY=CY+ROW_H+ROW_G
+
+-- Lock Camera
+local lockCamBtn=mkBtn(scrollFrame,"LockCamBtn",UDim2.new(0,PAD,0,CY),"[unlock] LOCK CAMERA: OFF",IW,ROW_H,Color3.fromRGB(45,45,65))
+CY=CY+ROW_H+ROW_G
+
+mkSep(scrollFrame,CY); CY=CY+5
+
+-- Konversi + Clear
+local convertBtn=mkBtn(scrollFrame,"ConvertBtn",UDim2.new(0,PAD,0,CY),"[fast] KONVERSI SCRIPT",HALF,ROW_H,Color3.fromRGB(0,110,230))
+local clearBtn  =mkBtn(scrollFrame,"ClearBtn",UDim2.new(0,PAD+HALF+4,0,CY),"[trash] CLEAR",HALF,ROW_H,Color3.fromRGB(140,40,40))
+CY=CY+ROW_H+PAD
+
+scrollFrame.CanvasSize=UDim2.new(0,0,0,CY)
+
+-- =====================================================
+-- PANEL MATERIAL
+-- =====================================================
+local matListPanel=Instance.new("Frame"); matListPanel.Name="MatListPanel"; matListPanel.Size=UDim2.new(0,MAT_W,0,MAT_H)
+matListPanel.Position=UDim2.new(0,PANEL_W+100,0.5,-(MAT_H/2)); matListPanel.BackgroundColor3=Color3.fromRGB(22,22,30)
+matListPanel.BorderSizePixel=0; matListPanel.Visible=false; matListPanel.ZIndex=50; matListPanel.ClipsDescendants=true
+matListPanel.Parent=screenGui; corner(matListPanel,12)
+
+local matListHeader=Instance.new("Frame"); matListHeader.Size=UDim2.new(1,0,0,36); matListHeader.BackgroundColor3=Color3.fromRGB(35,35,48)
+matListHeader.BorderSizePixel=0; matListHeader.ZIndex=51; matListHeader.Parent=matListPanel; corner(matListHeader,12)
+local matListTitle=Instance.new("TextLabel"); matListTitle.Size=UDim2.new(1,-44,1,0); matListTitle.Position=UDim2.new(0,10,0,0)
+matListTitle.Text="[copy] Material ("..#materials.." jenis)"; matListTitle.BackgroundTransparency=1; matListTitle.TextColor3=Color3.fromRGB(255,255,255)
+matListTitle.Font=Enum.Font.GothamBold; matListTitle.TextSize=15; matListTitle.TextXAlignment=Enum.TextXAlignment.Left; matListTitle.ZIndex=51; matListTitle.Parent=matListHeader
+local closeMatBtn=Instance.new("TextButton"); closeMatBtn.Size=UDim2.new(0,26,0,26); closeMatBtn.Position=UDim2.new(1,-30,0,5)
+closeMatBtn.BackgroundColor3=Color3.fromRGB(200,50,50); closeMatBtn.BorderSizePixel=0; closeMatBtn.Text="X"; closeMatBtn.TextColor3=Color3.fromRGB(255,255,255)
+closeMatBtn.TextSize=14; closeMatBtn.Font=Enum.Font.GothamBold; closeMatBtn.ZIndex=52; closeMatBtn.Parent=matListHeader; corner(closeMatBtn,6)
+local MAT_HEADER_H=40
+local matListScroll=Instance.new("ScrollingFrame"); matListScroll.Size=UDim2.new(1,-8,0,MAT_H-MAT_HEADER_H-4)
+matListScroll.Position=UDim2.new(0,4,0,MAT_HEADER_H); matListScroll.BackgroundColor3=Color3.fromRGB(18,18,26)
+matListScroll.BorderSizePixel=0; matListScroll.ScrollBarThickness=5; matListScroll.ScrollBarImageColor3=Color3.fromRGB(80,80,100); matListScroll.ZIndex=51; matListScroll.Parent=matListPanel; corner(matListScroll,8)
+local COLS=3; local MAT_INNER=MAT_W-8-5; local MAT_GAP=4
+local MAT_BW=math.floor((MAT_INNER-MAT_GAP*(COLS-1)-8)/COLS); local MAT_BH=30; local MAT_ROW_G=4
+for i,matName in ipairs(materials) do
+	local row=math.floor((i-1)/COLS); local col=(i-1)%COLS
+	local xOff=4+col*(MAT_BW+MAT_GAP); local yOff=4+row*(MAT_BH+MAT_ROW_G)
+	local mi=Instance.new("TextButton"); mi.Size=UDim2.new(0,MAT_BW,0,MAT_BH); mi.Position=UDim2.new(0,xOff,0,yOff)
+	mi.Text=materialNames[matName] or matName; mi.BackgroundColor3=materialColors[matName] or Color3.fromRGB(100,100,100)
+	mi.TextColor3=Color3.new(1,1,1); mi.Font=Enum.Font.GothamSemibold; mi.TextSize=13; mi.BorderSizePixel=0; mi.ZIndex=52; mi.Parent=matListScroll; corner(mi,5)
+	mi.MouseButton1Click:Connect(function()
+		for j,m in ipairs(materials) do if m==matName then matIndex=j; currentMaterial=matName; matBtn.Text=materialNames[matName] or matName; break end end
+		showMaterialList=false; matListPanel.Visible=false
+	end)
+end
+local MAT_ROWS=math.ceil(#materials/COLS)
+matListScroll.CanvasSize=UDim2.new(0,0,0,4+MAT_ROWS*(MAT_BH+MAT_ROW_G))
+makeDraggable(matListPanel,matListHeader)
+
+-- =====================================================
+-- SCRIPT LIST PANEL
+-- =====================================================
+local scriptListPanel=Instance.new("Frame"); scriptListPanel.Name="ScriptListPanel"
+scriptListPanel.Size=UDim2.new(0,PANEL_W,0,0); scriptListPanel.Position=UDim2.new(0,PANEL_W+100,0.5,-(PANEL_H/2))
+scriptListPanel.BackgroundColor3=Color3.fromRGB(28,28,35); scriptListPanel.BorderSizePixel=0
+scriptListPanel.ClipsDescendants=true; scriptListPanel.Visible=false; scriptListPanel.ZIndex=100; scriptListPanel.Parent=screenGui
+corner(scriptListPanel,12); makeDraggable(scriptListPanel)
+local scriptHeader=Instance.new("Frame"); scriptHeader.Size=UDim2.new(1,0,0,36); scriptHeader.BackgroundColor3=Color3.fromRGB(38,38,50)
+scriptHeader.BorderSizePixel=0; scriptHeader.ZIndex=101; scriptHeader.Parent=scriptListPanel; corner(scriptHeader,12)
+local scriptHeaderTitle=Instance.new("TextLabel"); scriptHeaderTitle.Size=UDim2.new(1,-44,1,0); scriptHeaderTitle.Position=UDim2.new(0,10,0,0)
+scriptHeaderTitle.BackgroundTransparency=1; scriptHeaderTitle.Text="[copy] Script List  V16"; scriptHeaderTitle.TextColor3=Color3.fromRGB(255,255,255)
+scriptHeaderTitle.TextSize=15; scriptHeaderTitle.Font=Enum.Font.GothamBold; scriptHeaderTitle.TextXAlignment=Enum.TextXAlignment.Left; scriptHeaderTitle.ZIndex=101; scriptHeaderTitle.Parent=scriptHeader
+local closeListBtn=Instance.new("TextButton"); closeListBtn.Size=UDim2.new(0,28,0,28); closeListBtn.Position=UDim2.new(1,-32,0,4)
+closeListBtn.BackgroundColor3=Color3.fromRGB(200,50,50); closeListBtn.BorderSizePixel=0; closeListBtn.Text="X"; closeListBtn.TextColor3=Color3.fromRGB(255,255,255)
+closeListBtn.TextSize=14; closeListBtn.Font=Enum.Font.GothamBold; closeListBtn.ZIndex=101; closeListBtn.Parent=scriptHeader; corner(closeListBtn,6)
+local scriptListScroll=Instance.new("ScrollingFrame"); scriptListScroll.Size=UDim2.new(1,-8,1,-44); scriptListScroll.Position=UDim2.new(0,4,0,42)
+scriptListScroll.BackgroundColor3=Color3.fromRGB(20,20,26); scriptListScroll.BorderSizePixel=0; scriptListScroll.ScrollBarThickness=5; scriptListScroll.CanvasSize=UDim2.new(0,0,0,0)
+scriptListScroll.ZIndex=101; scriptListScroll.Parent=scriptListPanel; corner(scriptListScroll,8)
+local scriptListLayout=Instance.new("UIListLayout"); scriptListLayout.Padding=UDim.new(0,4); scriptListLayout.SortOrder=Enum.SortOrder.LayoutOrder; scriptListLayout.Parent=scriptListScroll
+scriptListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	scriptListScroll.CanvasSize=UDim2.new(0,0,0,scriptListLayout.AbsoluteContentSize.Y+8)
+end)
+
+local function createScriptViewer(scriptName,scriptContent)
+	local vp=Instance.new("Frame"); vp.Name="ScriptViewer"; vp.Size=UDim2.new(0,PANEL_W,0,PANEL_H)
+	vp.Position=UDim2.new(0.5,-200,0.5,-260); vp.BackgroundColor3=Color3.fromRGB(26,26,33)
+	vp.BorderSizePixel=0; vp.ZIndex=200; vp.Parent=screenGui; corner(vp,12)
+	local vh=Instance.new("Frame"); vh.Size=UDim2.new(1,0,0,38); vh.BackgroundColor3=Color3.fromRGB(38,38,52)
+	vh.BorderSizePixel=0; vh.ZIndex=201; vh.Parent=vp; corner(vh,12); makeDraggable(vp,vh)
+	local vt=Instance.new("TextLabel"); vt.Size=UDim2.new(1,-48,1,0); vt.Position=UDim2.new(0,10,0,0)
+	vt.BackgroundTransparency=1; vt.Text=scriptName; vt.TextColor3=Color3.fromRGB(255,255,255)
+	vt.TextSize=14; vt.Font=Enum.Font.GothamBold; vt.TextXAlignment=Enum.TextXAlignment.Left; vt.TextTruncate=Enum.TextTruncate.AtEnd; vt.ZIndex=201; vt.Parent=vh
+	local cvb=Instance.new("TextButton"); cvb.Size=UDim2.new(0,30,0,30); cvb.Position=UDim2.new(1,-34,0,4)
+	cvb.BackgroundColor3=Color3.fromRGB(200,50,50); cvb.BorderSizePixel=0; cvb.Text="X"; cvb.TextColor3=Color3.fromRGB(255,255,255)
+	cvb.TextSize=14; cvb.Font=Enum.Font.GothamBold; cvb.ZIndex=201; cvb.Parent=vh; corner(cvb,7)
+	local ss=Instance.new("ScrollingFrame"); ss.Size=UDim2.new(1,-14,1,-90); ss.Position=UDim2.new(0,7,0,44)
+	ss.BackgroundColor3=Color3.fromRGB(16,16,22); ss.BorderSizePixel=0; ss.ScrollBarThickness=5; ss.ZIndex=201; ss.Parent=vp; corner(ss,7)
+	local sb=Instance.new("TextBox"); sb.Size=UDim2.new(1,-8,1,0); sb.Position=UDim2.new(0,4,0,0)
+	sb.BackgroundTransparency=1; sb.Text=scriptContent; sb.TextColor3=Color3.fromRGB(210,210,210)
+	sb.TextSize=12; sb.Font=Enum.Font.Code; sb.TextXAlignment=Enum.TextXAlignment.Left; sb.TextYAlignment=Enum.TextYAlignment.Top
+	sb.MultiLine=true; sb.ClearTextOnFocus=false; sb.TextWrapped=true; sb.ZIndex=201; sb.Parent=ss
+	local ts2=game:GetService("TextService")
+	local function upd() local sz=ts2:GetTextSize(sb.Text,sb.TextSize,sb.Font,Vector2.new(ss.AbsoluteSize.X-12,math.huge)); sb.Size=UDim2.new(1,-8,0,math.max(sz.Y+10,ss.AbsoluteSize.Y)); ss.CanvasSize=UDim2.new(0,0,0,sb.AbsoluteSize.Y+10) end
+	sb:GetPropertyChangedSignal("Text"):Connect(upd); upd()
+	local cpyBtn=Instance.new("TextButton"); cpyBtn.Size=UDim2.new(0,PANEL_W/2-14,0,32); cpyBtn.Position=UDim2.new(0,7,1,-38)
+	cpyBtn.BackgroundColor3=Color3.fromRGB(40,160,70); cpyBtn.BorderSizePixel=0; cpyBtn.Text="COPY"; cpyBtn.TextColor3=Color3.fromRGB(255,255,255)
+	cpyBtn.TextSize=14; cpyBtn.Font=Enum.Font.GothamBold; cpyBtn.ZIndex=201; cpyBtn.Parent=vp; corner(cpyBtn,7)
+	cvb.MouseButton1Click:Connect(function() vp:Destroy() end)
+	cpyBtn.MouseButton1Click:Connect(function() setclipboard(sb.Text); cpyBtn.Text="COPIED!"; task.wait(2); cpyBtn.Text="COPY" end)
+end
+
+local function addScriptToList(scriptName,scriptContent)
+	local si=Instance.new("Frame"); si.Size=UDim2.new(1,-8,0,64); si.BackgroundColor3=Color3.fromRGB(33,33,42)
+	si.BorderSizePixel=0; si.ZIndex=101; si.Parent=scriptListScroll; corner(si,7)
+	local nl=Instance.new("TextLabel"); nl.Size=UDim2.new(1,-10,0,24); nl.Position=UDim2.new(0,7,0,4)
+	nl.BackgroundTransparency=1; nl.Text=scriptName; nl.TextColor3=Color3.fromRGB(255,255,255)
+	nl.TextSize=13; nl.Font=Enum.Font.GothamBold; nl.TextXAlignment=Enum.TextXAlignment.Left; nl.TextTruncate=Enum.TextTruncate.AtEnd; nl.ZIndex=101; nl.Parent=si
+	local vb=Instance.new("TextButton"); vb.Size=UDim2.new(0.48,0,0,30); vb.Position=UDim2.new(0,7,0,30)
+	vb.BackgroundColor3=Color3.fromRGB(0,110,220); vb.BorderSizePixel=0; vb.Text="View/Edit"; vb.TextColor3=Color3.fromRGB(255,255,255)
+	vb.TextSize=13; vb.Font=Enum.Font.GothamMedium; vb.ZIndex=101; vb.Parent=si; corner(vb,5)
+	local cb=Instance.new("TextButton"); cb.Size=UDim2.new(0.48,0,0,30); cb.Position=UDim2.new(0.52,0,0,30)
+	cb.BackgroundColor3=Color3.fromRGB(40,160,70); cb.BorderSizePixel=0; cb.Text="Copy"; cb.TextColor3=Color3.fromRGB(255,255,255)
+	cb.TextSize=13; cb.Font=Enum.Font.GothamMedium; cb.ZIndex=101; cb.Parent=si; corner(cb,5)
+	vb.MouseButton1Click:Connect(function() createScriptViewer(scriptName,scriptContent) end)
+	cb.MouseButton1Click:Connect(function() setclipboard(scriptContent); cb.Text="Copied!"; task.wait(2); cb.Text="Copy" end)
+end
+
+-- =====================================================
+-- [V15] BIOME PANEL
+-- =====================================================
+local biomePanel=Instance.new("Frame"); biomePanel.Name="BiomePanel"
+biomePanel.Size=UDim2.new(0,300,0,320); biomePanel.Position=UDim2.new(0,PANEL_W+100,0.3,0)
+biomePanel.BackgroundColor3=Color3.fromRGB(22,30,22); biomePanel.BorderSizePixel=0
+biomePanel.Visible=false; biomePanel.ZIndex=60; biomePanel.ClipsDescendants=true; biomePanel.Parent=screenGui; corner(biomePanel,12)
+local biomePanelH=Instance.new("Frame",biomePanel); biomePanelH.Size=UDim2.new(1,0,0,36); biomePanelH.BackgroundColor3=Color3.fromRGB(30,50,30)
+biomePanelH.BorderSizePixel=0; biomePanelH.ZIndex=61; corner(biomePanelH,12)
+local biomePanelTitle=Instance.new("TextLabel",biomePanelH); biomePanelTitle.Size=UDim2.new(1,-44,1,0); biomePanelTitle.Position=UDim2.new(0,10,0,0)
+biomePanelTitle.BackgroundTransparency=1; biomePanelTitle.Text="[world] Preset Biome"; biomePanelTitle.TextColor3=Color3.fromRGB(255,255,255)
+biomePanelTitle.Font=Enum.Font.GothamBold; biomePanelTitle.TextSize=15; biomePanelTitle.TextXAlignment=Enum.TextXAlignment.Left; biomePanelTitle.ZIndex=61
+local closeBiomeBtn=Instance.new("TextButton",biomePanelH); closeBiomeBtn.Size=UDim2.new(0,26,0,26); closeBiomeBtn.Position=UDim2.new(1,-30,0,5)
+closeBiomeBtn.BackgroundColor3=Color3.fromRGB(200,50,50); closeBiomeBtn.BorderSizePixel=0; closeBiomeBtn.Text="X"; closeBiomeBtn.TextColor3=Color3.fromRGB(255,255,255)
+closeBiomeBtn.TextSize=14; closeBiomeBtn.Font=Enum.Font.GothamBold; closeBiomeBtn.ZIndex=62; corner(closeBiomeBtn,5)
+makeDraggable(biomePanel,biomePanelH)
+local infoLbl=Instance.new("TextLabel",biomePanel); infoLbl.Size=UDim2.new(1,-12,0,32); infoLbl.Position=UDim2.new(0,6,0,40)
+infoLbl.BackgroundTransparency=1; infoLbl.Text="Biome digenerate di depan kamera.\nMaterial aktif dipakai sebagai dasar."
+infoLbl.TextColor3=Color3.fromRGB(160,200,160); infoLbl.Font=Enum.Font.Gotham; infoLbl.TextSize=11
+infoLbl.TextXAlignment=Enum.TextXAlignment.Left; infoLbl.TextWrapped=true; infoLbl.ZIndex=61
+local biomeScrollY=78
+for i,b in ipairs(biomePresets) do
+	local bb=mkBtn(biomePanel,"B"..i,UDim2.new(0,6,0,biomeScrollY),"[play] "..b.name,288,34,Color3.fromRGB(40,80,50))
+	bb.ZIndex=62; bb.TextSize=14
+	bb.MouseButton1Click:Connect(function()
+		bb.Text="[loading] Generating..."; bb.BackgroundColor3=Color3.fromRGB(80,140,60)
+		task.spawn(function()
+			applyBiome(b)
+			bb.Text="[OK] "..b.name; bb.BackgroundColor3=Color3.fromRGB(55,130,55)
+			task.wait(2); bb.Text="[play] "..b.name; bb.BackgroundColor3=Color3.fromRGB(40,80,50)
+		end)
+	end)
+	biomeScrollY=biomeScrollY+38
+end
+biomePanel.Size=UDim2.new(0,300,0,biomeScrollY+10)
+closeBiomeBtn.MouseButton1Click:Connect(function() biomePanel.Visible=false end)
+
+-- =====================================================
+-- [V15] COLOR PICKER PANEL (per material)
+-- =====================================================
+local CP_W,CP_H=340,360
+colorPickerPanel=Instance.new("Frame"); colorPickerPanel.Name="ColorPickerPanel"
+colorPickerPanel.Size=UDim2.new(0,CP_W,0,CP_H); colorPickerPanel.Position=UDim2.new(0,PANEL_W+100,0.1,0)
+colorPickerPanel.BackgroundColor3=Color3.fromRGB(25,22,30); colorPickerPanel.BorderSizePixel=0
+colorPickerPanel.Visible=false; colorPickerPanel.ZIndex=70; colorPickerPanel.ClipsDescendants=true; colorPickerPanel.Parent=screenGui; corner(colorPickerPanel,12)
+local cpH=Instance.new("Frame",colorPickerPanel); cpH.Size=UDim2.new(1,0,0,36); cpH.BackgroundColor3=Color3.fromRGB(40,30,50)
+cpH.BorderSizePixel=0; cpH.ZIndex=71; corner(cpH,12); makeDraggable(colorPickerPanel,cpH)
+local cpTitle=Instance.new("TextLabel",cpH); cpTitle.Size=UDim2.new(1,-44,1,0); cpTitle.Position=UDim2.new(0,10,0,0)
+cpTitle.BackgroundTransparency=1; cpTitle.Text="[color] Color Picker - Material"; cpTitle.TextColor3=Color3.fromRGB(255,255,255)
+cpTitle.Font=Enum.Font.GothamBold; cpTitle.TextSize=14; cpTitle.TextXAlignment=Enum.TextXAlignment.Left; cpTitle.ZIndex=71
+local closeCpBtn=Instance.new("TextButton",cpH); closeCpBtn.Size=UDim2.new(0,26,0,26); closeCpBtn.Position=UDim2.new(1,-30,0,5)
+closeCpBtn.BackgroundColor3=Color3.fromRGB(200,50,50); closeCpBtn.BorderSizePixel=0; closeCpBtn.Text="X"; closeCpBtn.TextColor3=Color3.fromRGB(255,255,255)
+closeCpBtn.TextSize=14; closeCpBtn.Font=Enum.Font.GothamBold; closeCpBtn.ZIndex=72; corner(closeCpBtn,5)
+closeCpBtn.MouseButton1Click:Connect(function() colorPickerPanel.Visible=false end)
+
+-- Preview box
+local cpPreview=Instance.new("Frame",colorPickerPanel); cpPreview.Size=UDim2.new(0,CP_W-16,0,44); cpPreview.Position=UDim2.new(0,8,0,44)
+cpPreview.BackgroundColor3=Color3.fromRGB(100,100,100); cpPreview.BorderSizePixel=0; cpPreview.ZIndex=71; corner(cpPreview,8)
+local cpPreviewLbl=Instance.new("TextLabel",cpPreview); cpPreviewLbl.Size=UDim2.new(1,0,1,0); cpPreviewLbl.BackgroundTransparency=1
+cpPreviewLbl.Text="Pilih material dahulu"; cpPreviewLbl.TextColor3=Color3.fromRGB(255,255,255); cpPreviewLbl.Font=Enum.Font.GothamBold; cpPreviewLbl.TextSize=14; cpPreviewLbl.ZIndex=72
+
+-- RGB Sliders
+local cpCurrentMat = nil
+local cpR,cpG,cpB = 150,150,150
+local function cpMakeSlider(lbl,yOff,initVal)
+	local row=Instance.new("Frame",colorPickerPanel); row.Size=UDim2.new(0,CP_W-16,0,30); row.Position=UDim2.new(0,8,0,yOff)
+	row.BackgroundTransparency=1; row.ZIndex=71
+	local ll=Instance.new("TextLabel",row); ll.Size=UDim2.new(0,20,1,0); ll.BackgroundTransparency=1; ll.Text=lbl
+	ll.TextColor3=Color3.fromRGB(220,220,220); ll.Font=Enum.Font.GothamBold; ll.TextSize=13; ll.ZIndex=72
+	local sliderBg=Instance.new("Frame",row); sliderBg.Size=UDim2.new(1,-80,1,0); sliderBg.Position=UDim2.new(0,22,0,0)
+	sliderBg.BackgroundColor3=Color3.fromRGB(40,40,55); sliderBg.BorderSizePixel=0; sliderBg.ZIndex=71; corner(sliderBg,5)
+	local sliderFill=Instance.new("Frame",sliderBg); sliderFill.Size=UDim2.new(initVal/255,0,1,0); sliderFill.BackgroundColor3=Color3.fromRGB(80,120,200)
+	sliderFill.BorderSizePixel=0; sliderFill.ZIndex=72; corner(sliderFill,5)
+	local valLbl=Instance.new("TextLabel",row); valLbl.Size=UDim2.new(0,55,1,0); valLbl.Position=UDim2.new(1,-55,0,0)
+	valLbl.BackgroundTransparency=1; valLbl.Text=tostring(initVal); valLbl.TextColor3=Color3.fromRGB(255,255,255); valLbl.Font=Enum.Font.GothamBold; valLbl.TextSize=13; valLbl.ZIndex=72
+	-- Drag slider
+	local function updateSlider(absX)
+		local bg=sliderBg.AbsolutePosition.X; local bw=sliderBg.AbsoluteSize.X
+		local v=math.clamp(math.floor((absX-bg)/bw*255+0.5),0,255)
+		sliderFill.Size=UDim2.new(v/255,0,1,0); valLbl.Text=tostring(v)
+		return v
+	end
+	local dragging=false
+	sliderBg.InputBegan:Connect(function(inp)
+		if inp.UserInputType==Enum.UserInputType.MouseButton1 then dragging=true
+			local v=updateSlider(inp.Position.X)
+			if lbl=="R" then cpR=v elseif lbl=="G" then cpG=v else cpB=v end
+			cpPreview.BackgroundColor3=Color3.fromRGB(cpR,cpG,cpB)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(inp)
+		if dragging and inp.UserInputType==Enum.UserInputType.MouseMovement then
+			local v=updateSlider(inp.Position.X)
+			if lbl=="R" then cpR=v elseif lbl=="G" then cpG=v else cpB=v end
+			cpPreview.BackgroundColor3=Color3.fromRGB(cpR,cpG,cpB)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType==Enum.UserInputType.MouseButton1 then dragging=false end
+	end)
+	return sliderFill,valLbl
+end
+local cpRFill,cpRLbl=cpMakeSlider("R",98,150)
+local cpGFill,cpGLbl=cpMakeSlider("G",132,150)
+local cpBFill,cpBLbl=cpMakeSlider("B",166,150)
+
+-- Material select grid dalam color picker
+local cpMatScrollY=210
+local cpMatScroll=Instance.new("ScrollingFrame",colorPickerPanel); cpMatScroll.Size=UDim2.new(0,CP_W-16,0,90); cpMatScroll.Position=UDim2.new(0,8,0,cpMatScrollY)
+cpMatScroll.BackgroundColor3=Color3.fromRGB(18,18,26); cpMatScroll.BorderSizePixel=0; cpMatScroll.ScrollBarThickness=4; cpMatScroll.ZIndex=71; corner(cpMatScroll,6)
+local cpMAT_COLS=4; local cpMBW=math.floor((CP_W-28)/cpMAT_COLS)-2; local cpMBH=24; local cpMBG=3
+cpMatScroll.CanvasSize=UDim2.new(0,0,0,4+math.ceil(#materials/cpMAT_COLS)*(cpMBH+cpMBG))
+for i,mn in ipairs(materials) do
+	local row=math.floor((i-1)/cpMAT_COLS); local col=(i-1)%cpMAT_COLS
+	local mb=Instance.new("TextButton",cpMatScroll); mb.Size=UDim2.new(0,cpMBW,0,cpMBH)
+	mb.Position=UDim2.new(0,4+col*(cpMBW+cpMBG),0,4+row*(cpMBH+cpMBG))
+	mb.Text=materialNames[mn] or mn; mb.BackgroundColor3=customMatColors[mn] or materialColors[mn] or Color3.fromRGB(100,100,100)
+	mb.TextColor3=Color3.fromRGB(255,255,255); mb.Font=Enum.Font.GothamSemibold; mb.TextSize=11; mb.BorderSizePixel=0; mb.ZIndex=72; corner(mb,4)
+	mb.MouseButton1Click:Connect(function()
+		cpCurrentMat=mn
+		local c=customMatColors[mn] or materialColors[mn] or Color3.fromRGB(150,150,150)
+		cpR,cpG,cpB=math.floor(c.R*255+0.5),math.floor(c.G*255+0.5),math.floor(c.B*255+0.5)
+		cpPreview.BackgroundColor3=c
+		cpPreviewLbl.Text=(materialNames[mn] or mn).."  -  RGB("..cpR..","..cpG..","..cpB..")"
+		cpRFill.Size=UDim2.new(cpR/255,0,1,0); cpRLbl.Text=tostring(cpR)
+		cpGFill.Size=UDim2.new(cpG/255,0,1,0); cpGLbl.Text=tostring(cpG)
+		cpBFill.Size=UDim2.new(cpB/255,0,1,0); cpBLbl.Text=tostring(cpB)
+	end)
+end
+-- Apply + Reset buttons
+local cpApplyBtn=mkBtn(colorPickerPanel,"CpApply",UDim2.new(0,8,0,308),"[OK] APPLY KE TERRAIN",math.floor((CP_W-20)/2),32,Color3.fromRGB(40,150,70))
+cpApplyBtn.ZIndex=72; cpApplyBtn.TextSize=13
+local cpResetBtn=mkBtn(colorPickerPanel,"CpReset",UDim2.new(0,10+math.floor((CP_W-20)/2),0,308),"[reload] RESET DEFAULT",math.floor((CP_W-20)/2),32,Color3.fromRGB(120,60,60))
+cpResetBtn.ZIndex=72; cpResetBtn.TextSize=13
+cpApplyBtn.MouseButton1Click:Connect(function()
+	if not cpCurrentMat then return end
+	local newColor=Color3.fromRGB(cpR,cpG,cpB)
+	customMatColors[cpCurrentMat]=newColor
+	local T=getTerrainObj(); if not T then return end
+	local matE=materialEnum[cpCurrentMat]
+	if matE then pcall(function() T:SetMaterialColor(matE,newColor) end) end
+	cpApplyBtn.Text="[OK] Applied!"; task.wait(1); cpApplyBtn.Text="[OK] APPLY KE TERRAIN"
+end)
+cpResetBtn.MouseButton1Click:Connect(function()
+	if not cpCurrentMat then return end
+	customMatColors[cpCurrentMat]=nil
+	local defColor=materialColors[cpCurrentMat] or Color3.fromRGB(150,150,150)
+	local T=getTerrainObj(); if T then
+		local matE=materialEnum[cpCurrentMat]
+		if matE then pcall(function() T:SetMaterialColor(matE,defColor) end) end
+	end
+	cpR,cpG,cpB=math.floor(defColor.R*255+0.5),math.floor(defColor.G*255+0.5),math.floor(defColor.B*255+0.5)
+	cpPreview.BackgroundColor3=defColor
+	cpRFill.Size=UDim2.new(cpR/255,0,1,0); cpRLbl.Text=tostring(cpR)
+	cpGFill.Size=UDim2.new(cpG/255,0,1,0); cpGLbl.Text=tostring(cpG)
+	cpBFill.Size=UDim2.new(cpB/255,0,1,0); cpBLbl.Text=tostring(cpB)
+	cpResetBtn.Text="[reload] Resetted!"; task.wait(1); cpResetBtn.Text="[reload] RESET DEFAULT"
+end)
+
+-- Implementasi openColorPicker yang nyata
+openColorPicker = function(matName)
+	colorPickerPanel.Visible=true
+	if matName then
+		-- Auto-select material
+		cpCurrentMat=matName
+		local c=customMatColors[matName] or materialColors[matName] or Color3.fromRGB(150,150,150)
+		cpR,cpG,cpB=math.floor(c.R*255+0.5),math.floor(c.G*255+0.5),math.floor(c.B*255+0.5)
+		cpPreview.BackgroundColor3=c
+		cpPreviewLbl.Text=(materialNames[matName] or matName).."  -  RGB("..cpR..","..cpG..","..cpB..")"
+		cpRFill.Size=UDim2.new(cpR/255,0,1,0); cpRLbl.Text=tostring(cpR)
+		cpGFill.Size=UDim2.new(cpG/255,0,1,0); cpGLbl.Text=tostring(cpG)
+		cpBFill.Size=UDim2.new(cpB/255,0,1,0); cpBLbl.Text=tostring(cpB)
+	end
+end
+
+-- =====================================================
+-- [V16] F3X PANEL
+-- =====================================================
+local F3X_W,F3X_H=320,480
+local f3xPanel=Instance.new("Frame"); f3xPanel.Name="F3XPanel"
+f3xPanel.Size=UDim2.new(0,F3X_W,0,F3X_H); f3xPanel.Position=UDim2.new(1,-340,0,60)
+f3xPanel.BackgroundColor3=Color3.fromRGB(24,24,32); f3xPanel.BorderSizePixel=0
+f3xPanel.Visible=false; f3xPanel.ZIndex=80; f3xPanel.ClipsDescendants=true; f3xPanel.Parent=screenGui; corner(f3xPanel,12)
+local f3xHeader=Instance.new("Frame",f3xPanel); f3xHeader.Size=UDim2.new(1,0,0,36); f3xHeader.BackgroundColor3=Color3.fromRGB(30,60,90)
+f3xHeader.BorderSizePixel=0; f3xHeader.ZIndex=81; corner(f3xHeader,12); makeDraggable(f3xPanel,f3xHeader)
+local f3xTitle=Instance.new("TextLabel",f3xHeader); f3xTitle.Size=UDim2.new(1,-44,1,0); f3xTitle.Position=UDim2.new(0,10,0,0)
+f3xTitle.BackgroundTransparency=1; f3xTitle.Text="[tool] F3X Tools"; f3xTitle.TextColor3=Color3.fromRGB(255,255,255)
+f3xTitle.Font=Enum.Font.GothamBold; f3xTitle.TextSize=15; f3xTitle.TextXAlignment=Enum.TextXAlignment.Left; f3xTitle.ZIndex=81
+local closeF3X=Instance.new("TextButton",f3xHeader); closeF3X.Size=UDim2.new(0,26,0,26); closeF3X.Position=UDim2.new(1,-30,0,5)
+closeF3X.BackgroundColor3=Color3.fromRGB(200,50,50); closeF3X.BorderSizePixel=0; closeF3X.Text="X"; closeF3X.TextColor3=Color3.fromRGB(255,255,255)
+closeF3X.TextSize=14; closeF3X.Font=Enum.Font.GothamBold; closeF3X.ZIndex=82; corner(closeF3X,5)
+closeF3X.MouseButton1Click:Connect(function() f3xPanel.Visible=false; f3xMode=false; f3xClearSelection() end)
+
+-- Info label
+local f3xInfoLbl=Instance.new("TextLabel",f3xPanel); f3xInfoLbl.Size=UDim2.new(1,-12,0,40); f3xInfoLbl.Position=UDim2.new(0,6,0,42)
+f3xInfoLbl.BackgroundColor3=Color3.fromRGB(18,18,26); f3xInfoLbl.BorderSizePixel=0; f3xInfoLbl.ZIndex=81; corner(f3xInfoLbl,6)
+f3xInfoLbl.TextColor3=Color3.fromRGB(180,200,255); f3xInfoLbl.Font=Enum.Font.GothamSemibold; f3xInfoLbl.TextSize=12
+f3xInfoLbl.Text="Pilih part dengan SELECT tool"; f3xInfoLbl.TextWrapped=true
+
+local function refreshF3XInfo()
+	local name,pos,sz=f3xGetSelectionInfo()
+	local count=0; for _,_ in pairs(f3xSelected) do count=count+1 end
+	if count==0 then f3xInfoLbl.Text="Belum ada part dipilih"
+	else f3xInfoLbl.Text="[box] "..name.."\n[pos] "..pos.."  [ruler] "..sz end
+end
+
+-- Tool buttons grid
+local F3X_TOOLS = {
+	{"[mouse] SELECT",  "SELECT",  Color3.fromRGB(40,80,140)},
+	{"[move] MOVE",    "MOVE",    Color3.fromRGB(50,120,60)},
+	{"[measure] RESIZE",  "RESIZE",  Color3.fromRGB(100,70,30)},
+	{"[reload] ROTATE",  "ROTATE",  Color3.fromRGB(80,40,120)},
+	{"[trash] DELETE",  "DELETE",  Color3.fromRGB(140,40,40)},
+	{"[color] COLOR",   "COLOR",   Color3.fromRGB(60,80,100)},
+	{"[anchor] ANCHOR",  "ANCHOR",  Color3.fromRGB(80,80,40)},
+	{"[copy] CLONE",   "CLONE",   Color3.fromRGB(40,100,90)},
+	{"[lock] LOCK",    "LOCK",    Color3.fromRGB(70,50,80)},
+}
+local F3X_BW=math.floor((F3X_W-20)/3)-3
+local f3xToolBtns={}
+local f3xTY=88
+for i,td in ipairs(F3X_TOOLS) do
+	local col=(i-1)%3; local row=math.floor((i-1)/3)
+	local xOff=8+col*(F3X_BW+4)
+	local yOff=f3xTY+row*40
+	local b=mkBtn(f3xPanel,"F3XT"..i,UDim2.new(0,xOff,0,yOff),td[1],F3X_BW,34,td[3])
+	b.ZIndex=82; b.TextSize=12; f3xToolBtns[td[2]]=b
+end
+f3xTY=f3xTY+math.ceil(#F3X_TOOLS/3)*40+4
+
+-- Separator
+local f3xSepLine=Instance.new("Frame",f3xPanel); f3xSepLine.Size=UDim2.new(1,-16,0,1); f3xSepLine.Position=UDim2.new(0,8,0,f3xTY)
+f3xSepLine.BackgroundColor3=Color3.fromRGB(55,55,70); f3xSepLine.BorderSizePixel=0; f3xSepLine.ZIndex=81
+f3xTY=f3xTY+8
+
+-- MOVE sub-controls
+local f3xMoveLbl=Instance.new("TextLabel",f3xPanel); f3xMoveLbl.Size=UDim2.new(1,-16,0,20); f3xMoveLbl.Position=UDim2.new(0,8,0,f3xTY)
+f3xMoveLbl.BackgroundTransparency=1; f3xMoveLbl.Text="MOVE  (klik+drag di world, atau arah):"; f3xMoveLbl.TextColor3=Color3.fromRGB(160,180,220)
+f3xMoveLbl.Font=Enum.Font.Gotham; f3xMoveLbl.TextSize=11; f3xMoveLbl.TextXAlignment=Enum.TextXAlignment.Left; f3xMoveLbl.ZIndex=81
+f3xTY=f3xTY+22
+local MOVEBW=math.floor((F3X_W-20)/4)-2
+local moveDirs={{"<X",Vector3.new(-4,0,0)},{"->X",Vector3.new(4,0,0)},{"^Y",Vector3.new(0,4,0)},{"vY",Vector3.new(0,-4,0)},{"?Z",Vector3.new(0,0,-4)},{"?Z",Vector3.new(0,0,4)}}
+for i,d in ipairs(moveDirs) do
+	local col=(i-1)%4; local row=math.floor((i-1)/4)
+	local b=mkBtn(f3xPanel,"Mv"..i,UDim2.new(0,8+col*(MOVEBW+3),0,f3xTY+row*34),d[1],MOVEBW,30,Color3.fromRGB(40,90,60))
+	b.ZIndex=82; b.TextSize=12
+	b.MouseButton1Click:Connect(function() f3xMoveSelected(d[2]) end)
+end
+f3xTY=f3xTY+math.ceil(#moveDirs/4)*34+6
+
+-- ROTATE sub-controls
+local f3xRotLbl=Instance.new("TextLabel",f3xPanel); f3xRotLbl.Size=UDim2.new(1,-16,0,18); f3xRotLbl.Position=UDim2.new(0,8,0,f3xTY)
+f3xRotLbl.BackgroundTransparency=1; f3xRotLbl.Text="ROTATE:"; f3xRotLbl.TextColor3=Color3.fromRGB(160,180,220)
+f3xRotLbl.Font=Enum.Font.Gotham; f3xRotLbl.TextSize=11; f3xRotLbl.TextXAlignment=Enum.TextXAlignment.Left; f3xRotLbl.ZIndex=81
+f3xTY=f3xTY+20
+local rotBtns={{"X+90","X",90},{"X-90","X",-90},{"Y+90","Y",90},{"Y-90","Y",-90},{"Z+90","Z",90},{"Z-90","Z",-90}}
+local RBTNW=math.floor((F3X_W-20)/3)-3
+for i,d in ipairs(rotBtns) do
+	local col=(i-1)%3; local row=math.floor((i-1)/3)
+	local b=mkBtn(f3xPanel,"Rot"..i,UDim2.new(0,8+col*(RBTNW+4),0,f3xTY+row*34),d[1],RBTNW,30,Color3.fromRGB(60,35,100))
+	b.ZIndex=82; b.TextSize=11
+	b.MouseButton1Click:Connect(function() f3xRotateSelected(d[2],d[3]) end)
+end
+f3xTY=f3xTY+math.ceil(#rotBtns/3)*34+4
+
+-- RESIZE sub-controls
+local f3xRszLbl=Instance.new("TextLabel",f3xPanel); f3xRszLbl.Size=UDim2.new(1,-16,0,18); f3xRszLbl.Position=UDim2.new(0,8,0,f3xTY)
+f3xRszLbl.BackgroundTransparency=1; f3xRszLbl.Text="RESIZE (+2 / -2 per sumbu):"; f3xRszLbl.TextColor3=Color3.fromRGB(160,180,220)
+f3xRszLbl.Font=Enum.Font.Gotham; f3xRszLbl.TextSize=11; f3xRszLbl.TextXAlignment=Enum.TextXAlignment.Left; f3xRszLbl.ZIndex=81
+f3xTY=f3xTY+20
+local rszBtns={{"X+2","X",2},{"X-2","X",-2},{"Y+2","Y",2},{"Y-2","Y",-2},{"Z+2","Z",2},{"Z-2","Z",-2},{"ALL+","ALL",2},{"ALL-","ALL",-2}}
+local RSBTNW=math.floor((F3X_W-20)/4)-2
+for i,d in ipairs(rszBtns) do
+	local col=(i-1)%4; local row=math.floor((i-1)/4)
+	local b=mkBtn(f3xPanel,"Rsz"..i,UDim2.new(0,8+col*(RSBTNW+2),0,f3xTY+row*32),d[1],RSBTNW,28,Color3.fromRGB(80,55,20))
+	b.ZIndex=82; b.TextSize=11
+	b.MouseButton1Click:Connect(function() f3xResizeSelected(d[2],d[3]) end)
+end
+f3xTY=f3xTY+math.ceil(#rszBtns/4)*32+4
+
+-- Quick action buttons (Anchor, Lock, Clone, Delete)
+local qaBW=math.floor((F3X_W-20)/4)-2
+local qaList={
+	{"[anchor] Anchor","ANCHOR",Color3.fromRGB(80,80,40),function() f3xAnchorToggle(); refreshF3XInfo() end},
+	{"[lock] Lock","LOCK",Color3.fromRGB(70,50,80),function() f3xLockToggle(); refreshF3XInfo() end},
+	{"[copy] Clone","CLONE",Color3.fromRGB(40,100,90),function() f3xCloneSelected(); refreshF3XInfo() end},
+	{"[trash] Del","DELETE",Color3.fromRGB(140,40,40),function()
+		local count=0; for _,_ in pairs(f3xSelected) do count=count+1 end
+		if count>0 then f3xDeleteSelected(); refreshF3XInfo() end
+	end},
+}
+for i,qa in ipairs(qaList) do
+	local b=mkBtn(f3xPanel,"QA"..i,UDim2.new(0,8+(i-1)*(qaBW+3),0,f3xTY),qa[1],qaBW,30,qa[3])
+	b.ZIndex=82; b.TextSize=11
+	b.MouseButton1Click:Connect(qa[4])
+end
+f3xTY=f3xTY+36
+
+-- Snap grid control
+local snapLbl=Instance.new("TextLabel",f3xPanel); snapLbl.Size=UDim2.new(0,120,0,26); snapLbl.Position=UDim2.new(0,8,0,f3xTY)
+snapLbl.BackgroundTransparency=1; snapLbl.Text="Snap Grid: "..f3xSnapGrid.." stud"; snapLbl.TextColor3=Color3.fromRGB(160,180,220)
+snapLbl.Font=Enum.Font.Gotham; snapLbl.TextSize=11; snapLbl.TextXAlignment=Enum.TextXAlignment.Left; snapLbl.ZIndex=81
+local snapVals={0,1,2,4,8}; local snapIdx=2
+local snapCycleBtn=mkBtn(f3xPanel,"SnapCycle",UDim2.new(0,130,0,f3xTY),tostring(f3xSnapGrid),80,26,Color3.fromRGB(50,60,80))
+snapCycleBtn.ZIndex=82; snapCycleBtn.TextSize=12
+snapCycleBtn.MouseButton1Click:Connect(function()
+	snapIdx=snapIdx%#snapVals+1; f3xSnapGrid=snapVals[snapIdx]
+	snapCycleBtn.Text=tostring(f3xSnapGrid).." stud"; snapLbl.Text="Snap Grid: "..f3xSnapGrid.." stud"
+end)
+
+-- Resize F3X panel height
+f3xPanel.Size=UDim2.new(0,F3X_W,0,f3xTY+40)
+
+-- F3X tool button logic
+for toolName,btn in pairs(f3xToolBtns) do
+	btn.MouseButton1Click:Connect(function()
+		f3xTool=toolName
+		-- Highlight active button
+		for tn,b in pairs(f3xToolBtns) do
+			b.BackgroundColor3=Color3.fromRGB(40,40,55)
+		end
+		btn.BackgroundColor3=Color3.fromRGB(50,120,200)
+		if toolName=="DELETE" then
+			local count=0; for _,_ in pairs(f3xSelected) do count=count+1 end
+			if count>0 then f3xDeleteSelected(); refreshF3XInfo() end
+		elseif toolName=="ANCHOR" then f3xAnchorToggle()
+		elseif toolName=="LOCK" then f3xLockToggle()
+		elseif toolName=="CLONE" then f3xCloneSelected(); refreshF3XInfo()
+		end
+	end)
+end
+-- Init tool colors
+for _,b in pairs(f3xToolBtns) do b.BackgroundColor3=Color3.fromRGB(40,40,55) end
+if f3xToolBtns["SELECT"] then f3xToolBtns["SELECT"].BackgroundColor3=Color3.fromRGB(50,120,200) end
+
+-- =====================================================
+-- [V16] ARC PANEL
+-- =====================================================
+local ARC_W=280
+local arcPanel=Instance.new("Frame"); arcPanel.Name="ArcPanel"
+arcPanel.Size=UDim2.new(0,ARC_W,0,260); arcPanel.Position=UDim2.new(0,PANEL_W+8,0.5,0)
+arcPanel.BackgroundColor3=Color3.fromRGB(22,26,30); arcPanel.BorderSizePixel=0
+arcPanel.Visible=false; arcPanel.ZIndex=75; arcPanel.ClipsDescendants=true; arcPanel.Parent=screenGui; corner(arcPanel,12)
+local arcH=Instance.new("Frame",arcPanel); arcH.Size=UDim2.new(1,0,0,36); arcH.BackgroundColor3=Color3.fromRGB(30,50,60)
+arcH.BorderSizePixel=0; arcH.ZIndex=76; corner(arcH,12); makeDraggable(arcPanel,arcH)
+local arcTitle=Instance.new("TextLabel",arcH); arcTitle.Size=UDim2.new(1,-44,1,0); arcTitle.Position=UDim2.new(0,10,0,0)
+arcTitle.BackgroundTransparency=1; arcTitle.Text="[wave] Arc / Dome Tools"; arcTitle.TextColor3=Color3.fromRGB(255,255,255)
+arcTitle.Font=Enum.Font.GothamBold; arcTitle.TextSize=14; arcTitle.TextXAlignment=Enum.TextXAlignment.Left; arcTitle.ZIndex=76
+local closeArcBtn=Instance.new("TextButton",arcH); closeArcBtn.Size=UDim2.new(0,26,0,26); closeArcBtn.Position=UDim2.new(1,-30,0,5)
+closeArcBtn.BackgroundColor3=Color3.fromRGB(200,50,50); closeArcBtn.BorderSizePixel=0; closeArcBtn.Text="X"; closeArcBtn.TextColor3=Color3.fromRGB(255,255,255)
+closeArcBtn.TextSize=14; closeArcBtn.Font=Enum.Font.GothamBold; closeArcBtn.ZIndex=77; corner(closeArcBtn,5)
+closeArcBtn.MouseButton1Click:Connect(function() arcPanel.Visible=false; arcMode=false; arcPointA=nil; arcPending=false end)
+
+local arcInfoLbl=Instance.new("TextLabel",arcPanel); arcInfoLbl.Size=UDim2.new(1,-12,0,36); arcInfoLbl.Position=UDim2.new(0,6,0,42)
+arcInfoLbl.BackgroundColor3=Color3.fromRGB(18,18,26); arcInfoLbl.BorderSizePixel=0; arcInfoLbl.ZIndex=76; corner(arcInfoLbl,6)
+arcInfoLbl.TextColor3=Color3.fromRGB(180,220,200); arcInfoLbl.Font=Enum.Font.Gotham; arcInfoLbl.TextSize=11; arcInfoLbl.TextWrapped=true
+arcInfoLbl.Text="Pilih tool, lalu klik di dunia (beberapa butuh 2 klik: A->B)"
+
+local ARC_TOOLS={
+	{"[dome] DOME",    "DOME",   Color3.fromRGB(40,80,120),"1 klik = kubah bola besar"},
+	{"[arc] ARC WALL","ARCWALL",Color3.fromRGB(60,80,50), "2 klik (A->B) = dinding lengkung"},
+	{"[trench] TRENCH",  "TRENCH", Color3.fromRGB(70,50,40), "2 klik (A->B) = parit/sungai"},
+	{"[ruler] RAMP",    "RAMP",   Color3.fromRGB(55,65,40), "2 klik (A->B) = landai/slope"},
+}
+local arcToolBtns={}
+local arcTY=86
+for i,td in ipairs(ARC_TOOLS) do
+	local b=mkBtn(arcPanel,"AT"..i,UDim2.new(0,8,0,arcTY),td[1].."  "..td[4],ARC_W-16,32,td[3])
+	b.ZIndex=77; b.TextSize=12; b.TextXAlignment=Enum.TextXAlignment.Left
+	arcToolBtns[td[2]]=b
+	b.MouseButton1Click:Connect(function()
+		arcTool=td[2]; arcPointA=nil; arcPending=false
+		for _,ob in pairs(arcToolBtns) do ob.BackgroundColor3=Color3.fromRGB(35,35,48) end
+		b.BackgroundColor3=Color3.fromRGB(50,120,160)
+		local needs2=td[2]~="DOME"
+		arcInfoLbl.Text=(needs2 and "KLIK titik A di dunia" or "KLIK titik di dunia untuk buat "..td[2])
+	end)
+	arcTY=arcTY+36
+end
+for _,b in pairs(arcToolBtns) do b.BackgroundColor3=Color3.fromRGB(35,35,48) end
+if arcToolBtns["DOME"] then arcToolBtns["DOME"].BackgroundColor3=Color3.fromRGB(50,120,160) end
+
+-- =====================================================
+-- TOMBOL SAMPING
+-- =====================================================
+local SIDE_SIZE=54
+local function mkSideBtn(text,yPos,bgColor)
+	local b=Instance.new("TextButton"); b.Size=UDim2.new(0,SIDE_SIZE,0,SIDE_SIZE); b.Position=UDim2.new(0,18,0,yPos)
+	b.Text=text; b.BackgroundColor3=bgColor; b.TextColor3=Color3.new(1,1,1); b.Font=Enum.Font.GothamBold
+	b.TextSize=24; b.BorderSizePixel=0; b.ZIndex=100; b.Parent=screenGui; corner(b,27); return b
+end
+local toggleLogo       =mkSideBtn("[tools]",  60, Color3.fromRGB(20,20,25))
+local quickDisableBtn  =mkSideBtn("[off]", 120, Color3.fromRGB(120,40,40))
+local ulangOutsideBtn  =mkSideBtn("[undo]", 180, Color3.fromRGB(130,90,25))
+local matListToggleBtn =mkSideBtn("[copy]", 240, Color3.fromRGB(40,70,110))
+
+-- =====================================================
+-- UPDATE STATE
+-- =====================================================
+local function updateQuickDisableBtn()
+	if smoothMode and placementEnabled then quickDisableBtn.Text="[brush]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(80,100,140)
+	elseif raiseMode and placementEnabled then quickDisableBtn.Text="[hill]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(60,140,70)
+	elseif lowerMode and placementEnabled then quickDisableBtn.Text="[down]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(50,80,150)
+	elseif flattenMode and placementEnabled then quickDisableBtn.Text="[ruler]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(50,130,100)
+	elseif fillMode then quickDisableBtn.Text="[fill]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(50,80,130)
+	elseif roadMode and placementEnabled then quickDisableBtn.Text="[road]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(130,100,35)
+	elseif paintMode and placementEnabled then quickDisableBtn.Text="[color]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(50,100,130)
+	elseif tapMode and placementEnabled then quickDisableBtn.Text="[tap]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(50,130,80)
+	elseif placementEnabled then quickDisableBtn.Text="OK"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(55,170,75)
+	else quickDisableBtn.Text="[off]"; quickDisableBtn.BackgroundColor3=Color3.fromRGB(120,40,40) end
+end
+
+-- Implementasi nyata updateUndoRedoBtns (forward-declared sebelumnya)
+updateUndoRedoBtns = function()
+	local undoCount = paintMode and #paintUndoStack or #brushUndoStack
+	local redoCount = paintMode and #paintRedoStack or #brushRedoStack
+	undoBtn.Text = "[undo] UNDO  ["..undoCount.."]"
+	redoBtn.Text = "[redo] REDO  ["..redoCount.."]"
+	undoBtn.BackgroundColor3 = undoCount>0 and Color3.fromRGB(140,90,30) or Color3.fromRGB(55,45,30)
+	redoBtn.BackgroundColor3 = redoCount>0 and Color3.fromRGB(30,90,140) or Color3.fromRGB(30,45,55)
+end
+
+local function updateBrushBtn()
+	if limitReached then brushTerrainOnlyBtn.Text="[!] LIMIT! CLEAR dulu"; brushTerrainOnlyBtn.BackgroundColor3=Color3.fromRGB(170,45,45)
+	elseif placementEnabled and not tunnelMode and not roadMode and not paintMode and not tapMode and not eraserMode then
+		brushTerrainOnlyBtn.Text="[mountain] BRUSH ON ["..getTotalTerrainCount().."/"..TERRAIN_LIMIT.."]"; brushTerrainOnlyBtn.BackgroundColor3=Color3.fromRGB(110,85,170)
+	else brushTerrainOnlyBtn.Text="[mountain] BRUSH: OFF"; brushTerrainOnlyBtn.BackgroundColor3=Color3.fromRGB(70,55,100) end
+end
+
+local function disableAllModes()
+	placementEnabled=false; tunnelMode=false; roadMode=false; paintMode=false
+	tapMode=false; partToTerrainMode=false; eraserMode=false; fillMode=false
+	smoothMode=false; raiseMode=false; lowerMode=false; flattenMode=false
+	fillPointA=nil; fillPending=false; flattenY=nil
+	tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110)
+	roadModeBtn.Text="[road] Jalan: OFF"; roadModeBtn.BackgroundColor3=Color3.fromRGB(80,65,30)
+	paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100)
+	tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70)
+	fillModeBtn.Text="[fill] FILL: OFF"; fillModeBtn.BackgroundColor3=Color3.fromRGB(50,80,110)
+	raiseModeBtn.Text="[hill] RAISE: OFF"; raiseModeBtn.BackgroundColor3=Color3.fromRGB(60,85,55)
+	lowerModeBtn.Text="[down] LOWER: OFF"; lowerModeBtn.BackgroundColor3=Color3.fromRGB(55,70,90)
+	smoothModeBtn.Text="[brush] SMOOTH: OFF"; smoothModeBtn.BackgroundColor3=Color3.fromRGB(70,80,95)
+	flattenModeBtn.Text="[ruler] FLATTEN: OFF"; flattenModeBtn.BackgroundColor3=Color3.fromRGB(60,85,75)
+	partToTerrainBtn.Text="[brick] Part->Terrain"; partToTerrainBtn.BackgroundColor3=Color3.fromRGB(80,60,90)
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor(); updateUndoRedoBtns()
+end
+
+-- =====================================================
+-- EVENT HANDLERS
+-- =====================================================
+toggleLogo.MouseButton1Click:Connect(function() panelVisible=not panelVisible; pluginFrame.Visible=panelVisible end)
+
+quickDisableBtn.MouseButton1Click:Connect(function()
+	if limitReached then return end
+	placementEnabled=not placementEnabled
+	if placementEnabled and tunnelMode then tunnelMode=false; tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110) end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+tunnelBtn.MouseButton1Click:Connect(function()
+	tunnelMode=not tunnelMode; tunnelBtn.Text=tunnelMode and "[hole] Gali: ON" or "[hole] Gali: OFF"
+	tunnelBtn.BackgroundColor3=tunnelMode and Color3.fromRGB(130,130,190) or Color3.fromRGB(70,70,110)
+	if tunnelMode then
+		paintMode=false; roadMode=false; tapMode=false; placementEnabled=false
+		paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100)
+		tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70)
+		updateBrushBtn(); updateQuickDisableBtn()
+	end; updateCrosshairColor()
+end)
+
+roadModeBtn.MouseButton1Click:Connect(function()
+	roadMode=not roadMode
+	if roadMode then
+		roadModeBtn.Text="[road] Jalan: READY"; roadModeBtn.BackgroundColor3=Color3.fromRGB(140,110,40)
+		paintMode=false; tunnelMode=false; tapMode=false; placementEnabled=false
+		paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100)
+		tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110)
+		tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70); updateBrushBtn()
+	else roadModeBtn.Text="[road] Jalan: OFF"; roadModeBtn.BackgroundColor3=Color3.fromRGB(80,65,30); placementEnabled=false; lastRoadPos=nil; updateBrushBtn() end
+	updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+paintModeBtn.MouseButton1Click:Connect(function()
+	paintMode=not paintMode
+	if paintMode then
+		paintModeBtn.Text="[color] PAINT: ON"; paintModeBtn.BackgroundColor3=Color3.fromRGB(40,120,160)
+		tunnelMode=false; roadMode=false; tapMode=false; placementEnabled=true
+		tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110)
+		roadModeBtn.Text="[road] Jalan: OFF"; roadModeBtn.BackgroundColor3=Color3.fromRGB(80,65,30)
+		tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70); updateBrushBtn()
+	else paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100); placementEnabled=false; updateBrushBtn() end
+	updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+tapModeBtn.MouseButton1Click:Connect(function()
+	tapMode=not tapMode
+	if tapMode then
+		tapModeBtn.Text="[tap] TAP: ON"; tapModeBtn.BackgroundColor3=Color3.fromRGB(40,160,90)
+		tunnelMode=false; roadMode=false; paintMode=false; placementEnabled=true
+		tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110)
+		roadModeBtn.Text="[road] Jalan: OFF"; roadModeBtn.BackgroundColor3=Color3.fromRGB(80,65,30)
+		paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100); updateBrushBtn()
+	else tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70); placementEnabled=false; updateBrushBtn() end
+	updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+local flatModeActive=false
+flatBtn.MouseButton1Click:Connect(function()
+	flatModeActive=not flatModeActive; flatMode=flatModeActive
+	flatBtn.Text=flatModeActive and "[lock] Y-LOCK: ON [Y="..tostring(flatY or "?").."]" or "[lock] Y-LOCK: OFF"
+	flatBtn.BackgroundColor3=flatModeActive and Color3.fromRGB(40,130,90) or Color3.fromRGB(55,85,70)
+end)
+
+partToTerrainBtn.MouseButton1Click:Connect(function()
+	partToTerrainMode=not partToTerrainMode
+	if partToTerrainMode then
+		partToTerrainBtn.Text="[brick] PILIH PART!"; partToTerrainBtn.BackgroundColor3=Color3.fromRGB(150,60,180)
+		disableAllModes(); partToTerrainMode=true
+		partToTerrainBtn.Text="[brick] PILIH PART!"; partToTerrainBtn.BackgroundColor3=Color3.fromRGB(150,60,180)
+	else partToTerrainBtn.Text="[brick] Part->Terrain"; partToTerrainBtn.BackgroundColor3=Color3.fromRGB(80,60,90) end
+end)
+
+brushTerrainOnlyBtn.MouseButton1Click:Connect(function()
+	if limitReached then return end
+	placementEnabled=not placementEnabled
+	if placementEnabled then
+		tunnelMode=false; roadMode=false; paintMode=false; tapMode=false
+		tunnelBtn.Text="[hole] Gali: OFF"; tunnelBtn.BackgroundColor3=Color3.fromRGB(70,70,110)
+		roadModeBtn.Text="[road] Jalan: OFF"; roadModeBtn.BackgroundColor3=Color3.fromRGB(80,65,30)
+		paintModeBtn.Text="[color] PAINT: OFF"; paintModeBtn.BackgroundColor3=Color3.fromRGB(60,80,100)
+		tapModeBtn.Text="[tap] TAP: OFF"; tapModeBtn.BackgroundColor3=Color3.fromRGB(60,90,70)
+	end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+indToggleBtn.MouseButton1Click:Connect(function()
+	indicatorEnabled=not indicatorEnabled
+	indToggleBtn.Text=indicatorEnabled and "[circle] Indicator: ON" or "[circle] Indicator: OFF"
+	indToggleBtn.BackgroundColor3=indicatorEnabled and Color3.fromRGB(40,90,180) or Color3.fromRGB(40,40,70)
+	updateIndicatorVisibility()
+end)
+
+indModeBtn.MouseButton1Click:Connect(function()
+	indicatorModeIndex=indicatorModeIndex%#indicatorModes+1
+	local modeName=indicatorModes[indicatorModeIndex]
+	if modeName=="CROSSHAIR" then indModeBtn.Text="Mode: CROSSHAIR"; indModeBtn.BackgroundColor3=Color3.fromRGB(55,55,90)
+	else indModeBtn.Text="Mode: CURSOR"; indModeBtn.BackgroundColor3=Color3.fromRGB(35,80,110) end
+	updateIndicatorVisibility()
+end)
+
+-- [V13] LOCK CAMERA
+local cam = Workspace.CurrentCamera
+local camLockConn = nil  -- koneksi Heartbeat untuk freeze
+
+local function enableCameraLock()
+	cameraLocked = true
+	-- Simpan CFrame kamera saat ini
+	lockedCameraCFrame = cam.CFrame
+	-- Set ke Scriptable agar kita bisa override
+	cam.CameraType = Enum.CameraType.Scriptable
+	-- Freeze: setiap frame paksa kembali ke CFrame yang disimpan
+	if camLockConn then camLockConn:Disconnect() end
+	camLockConn = RunService.RenderStepped:Connect(function()
+		if cameraLocked and lockedCameraCFrame then
+			cam.CFrame = lockedCameraCFrame
+		end
+	end)
+	lockCamBtn.Text = "[lock] LOCK CAMERA: ON  (klik unlock)"
+	lockCamBtn.BackgroundColor3 = Color3.fromRGB(180,60,40)
+end
+
+local function disableCameraLock()
+	cameraLocked = false
+	lockedCameraCFrame = nil
+	if camLockConn then camLockConn:Disconnect(); camLockConn = nil end
+	-- Kembalikan ke Custom agar player bisa gerak normal
+	cam.CameraType = Enum.CameraType.Custom
+	lockCamBtn.Text = "[unlock] LOCK CAMERA: OFF"
+	lockCamBtn.BackgroundColor3 = Color3.fromRGB(45,45,65)
+end
+
+lockCamBtn.MouseButton1Click:Connect(function()
+	if cameraLocked then
+		disableCameraLock()
+	else
+		enableCameraLock()
+	end
+end)
+
+matBtn.MouseButton1Click:Connect(function()
+	matIndex=matIndex%#materials+1; currentMaterial=materials[matIndex]; matBtn.Text=materialNames[currentMaterial] or currentMaterial
+end)
+
+shapeBtn.MouseButton1Click:Connect(function()
+	shapeIndex=shapeIndex%#shapes+1; currentShape=shapes[shapeIndex]
+	if currentShape=="Kotak" then
+		shapeBtn.Text="Kotak (kubus auto)"
+		local s=math.min(width,height,depth)
+		widthBox.Text=tostring(s); heightBox.Text=tostring(s); depthBox.Text=tostring(s)
+	else shapeBtn.Text=currentShape; widthBox.Text=tostring(width); heightBox.Text=tostring(height); depthBox.Text=tostring(depth) end
+end)
+
+local function applyGrassColor()
+	local T=getTerrainObj(); if not T then return end
+	T:SetMaterialColor(Enum.Material.Grass,grassColors[currentGrassColorIndex].color)
+	T:SetMaterialColor(Enum.Material.LeafyGrass,grassColors[currentGrassColorIndex].color)
+	saveGrassColorPersistent()
+end
+local function applyGroundColor()
+	local T=getTerrainObj(); if not T then return end
+	T:SetMaterialColor(Enum.Material.Ground,groundColors[currentGroundColorIndex].color)
+	T:SetMaterialColor(Enum.Material.Mud,groundColors[currentGroundColorIndex].color)
+end
+
+grassPrevBtn.MouseButton1Click:Connect(function()
+	currentGrassColorIndex=currentGrassColorIndex-1; if currentGrassColorIndex<1 then currentGrassColorIndex=#grassColors end
+	grassColorBtn.Text=grassColors[currentGrassColorIndex].name; grassColorBtn.BackgroundColor3=grassColors[currentGrassColorIndex].color; applyGrassColor()
+end)
+grassColorBtn.MouseButton1Click:Connect(function()
+	currentGrassColorIndex=currentGrassColorIndex%#grassColors+1
+	grassColorBtn.Text=grassColors[currentGrassColorIndex].name; grassColorBtn.BackgroundColor3=grassColors[currentGrassColorIndex].color; applyGrassColor()
+end)
+grassNextBtn.MouseButton1Click:Connect(function()
+	currentGrassColorIndex=currentGrassColorIndex%#grassColors+1
+	grassColorBtn.Text=grassColors[currentGrassColorIndex].name; grassColorBtn.BackgroundColor3=grassColors[currentGrassColorIndex].color; applyGrassColor()
+end)
+
+groundPrevBtn.MouseButton1Click:Connect(function()
+	currentGroundColorIndex=currentGroundColorIndex-1; if currentGroundColorIndex<1 then currentGroundColorIndex=#groundColors end
+	groundColorBtn.Text=groundColors[currentGroundColorIndex].name; groundColorBtn.BackgroundColor3=groundColors[currentGroundColorIndex].color; applyGroundColor()
+end)
+groundColorBtn.MouseButton1Click:Connect(function()
+	currentGroundColorIndex=currentGroundColorIndex%#groundColors+1
+	groundColorBtn.Text=groundColors[currentGroundColorIndex].name; groundColorBtn.BackgroundColor3=groundColors[currentGroundColorIndex].color; applyGroundColor()
+end)
+groundNextBtn.MouseButton1Click:Connect(function()
+	currentGroundColorIndex=currentGroundColorIndex%#groundColors+1
+	groundColorBtn.Text=groundColors[currentGroundColorIndex].name; groundColorBtn.BackgroundColor3=groundColors[currentGroundColorIndex].color; applyGroundColor()
+end)
+
+task.spawn(function()
+	task.wait(1)
+	if loadGrassColorPersistent() then
+		grassColorBtn.Text=grassColors[currentGrassColorIndex].name
+		grassColorBtn.BackgroundColor3=grassColors[currentGrassColorIndex].color; applyGrassColor()
+	end
+end)
+
+-- [V16] F3X PANEL BUTTON
+f3xPanelBtn.MouseButton1Click:Connect(function()
+	f3xPanel.Visible = not f3xPanel.Visible
+	f3xMode = f3xPanel.Visible
+	if not f3xPanel.Visible then f3xClearSelection() end
+	f3xPanelBtn.Text = f3xPanel.Visible and "[tool] F3X: ON  (klik part)" or "[tool] F3X TOOLS"
+	f3xPanelBtn.BackgroundColor3 = f3xPanel.Visible and Color3.fromRGB(50,120,200) or Color3.fromRGB(30,60,90)
+end)
+
+-- [V16] ARC PANEL BUTTON
+arcPanelBtn.MouseButton1Click:Connect(function()
+	arcPanel.Visible = not arcPanel.Visible
+	arcMode = arcPanel.Visible
+	if not arcPanel.Visible then arcPointA=nil; arcPending=false end
+	arcPanelBtn.Text = arcPanel.Visible and "[wave] ARC: ON" or "[wave] ARC/DOME"
+	arcPanelBtn.BackgroundColor3 = arcPanel.Visible and Color3.fromRGB(50,140,100) or Color3.fromRGB(30,60,55)
+end)
+
+-- [V16] BRUSH CURSOR TOGGLE
+brushCursorBtn.MouseButton1Click:Connect(function()
+	brushCursorEnabled = not brushCursorEnabled
+	brushCursorBtn.Text = brushCursorEnabled and "[target] BRUSH CURSOR: ON" or "[target] BRUSH CURSOR: OFF"
+	brushCursorBtn.BackgroundColor3 = brushCursorEnabled and Color3.fromRGB(50,80,60) or Color3.fromRGB(45,45,55)
+	if not brushCursorEnabled and brushCursorPart then
+		brushCursorPart.CFrame = CFrame.new(0,-9999,0)
+	end
+end)
+
+-- [V15] RAISE MODE
+raiseModeBtn.MouseButton1Click:Connect(function()
+	raiseMode=not raiseMode
+	if raiseMode then
+		raiseModeBtn.Text="[hill] RAISE: ON"; raiseModeBtn.BackgroundColor3=Color3.fromRGB(60,140,70)
+		disableAllModes(); raiseMode=true; placementEnabled=true
+		raiseModeBtn.Text="[hill] RAISE: ON"; raiseModeBtn.BackgroundColor3=Color3.fromRGB(60,140,70)
+	else raiseModeBtn.Text="[hill] RAISE: OFF"; raiseModeBtn.BackgroundColor3=Color3.fromRGB(60,85,55); placementEnabled=false end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+-- [V15] LOWER MODE
+lowerModeBtn.MouseButton1Click:Connect(function()
+	lowerMode=not lowerMode
+	if lowerMode then
+		lowerModeBtn.Text="[down] LOWER: ON"; lowerModeBtn.BackgroundColor3=Color3.fromRGB(50,80,150)
+		disableAllModes(); lowerMode=true; placementEnabled=true
+		lowerModeBtn.Text="[down] LOWER: ON"; lowerModeBtn.BackgroundColor3=Color3.fromRGB(50,80,150)
+	else lowerModeBtn.Text="[down] LOWER: OFF"; lowerModeBtn.BackgroundColor3=Color3.fromRGB(55,70,90); placementEnabled=false end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+-- [V15] SMOOTH MODE
+smoothModeBtn.MouseButton1Click:Connect(function()
+	smoothMode=not smoothMode
+	if smoothMode then
+		smoothModeBtn.Text="[brush] SMOOTH: ON"; smoothModeBtn.BackgroundColor3=Color3.fromRGB(80,100,140)
+		disableAllModes(); smoothMode=true; placementEnabled=true
+		smoothModeBtn.Text="[brush] SMOOTH: ON"; smoothModeBtn.BackgroundColor3=Color3.fromRGB(80,100,140)
+	else smoothModeBtn.Text="[brush] SMOOTH: OFF"; smoothModeBtn.BackgroundColor3=Color3.fromRGB(70,80,95); placementEnabled=false end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+-- [V15] FLATTEN MODE
+flattenModeBtn.MouseButton1Click:Connect(function()
+	flattenMode=not flattenMode
+	if flattenMode then
+		flattenModeBtn.Text="[ruler] FLATTEN: KLIK TARGET"; flattenModeBtn.BackgroundColor3=Color3.fromRGB(50,130,100)
+		disableAllModes(); flattenMode=true; flattenY=nil; placementEnabled=true
+		flattenModeBtn.Text="[ruler] FLATTEN: KLIK TARGET"; flattenModeBtn.BackgroundColor3=Color3.fromRGB(50,130,100)
+	else flattenModeBtn.Text="[ruler] FLATTEN: OFF"; flattenModeBtn.BackgroundColor3=Color3.fromRGB(60,85,75); placementEnabled=false; flattenY=nil end
+	updateBrushBtn(); updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+-- [V15] WORLD GRID
+gridBtn.MouseButton1Click:Connect(function()
+	gridVisible=not gridVisible
+	if gridVisible then
+		gridBtn.Text="[measure] GRID: ON"; gridBtn.BackgroundColor3=Color3.fromRGB(50,100,160)
+		buildWorldGrid()
+	else
+		gridBtn.Text="[measure] GRID: OFF"; gridBtn.BackgroundColor3=Color3.fromRGB(45,65,90)
+		removeWorldGrid()
+	end
+end)
+
+-- [V15] COLOR PICKER
+colorPickerBtn.MouseButton1Click:Connect(function()
+	openColorPicker(currentMaterial)
+end)
+
+-- [V15] BIOME
+biomeBtn.MouseButton1Click:Connect(function()
+	biomePanel.Visible=not biomePanel.Visible
+	if biomePanel.Visible then
+		local pp=pluginFrame.AbsolutePosition; local ps=pluginFrame.AbsoluteSize
+		biomePanel.Position=UDim2.new(0,pp.X+ps.X+8,0,pp.Y)
+	end
+end)
+
+-- [V14] FILL MODE
+fillModeBtn.MouseButton1Click:Connect(function()
+	fillMode=not fillMode
+	if fillMode then
+		fillModeBtn.Text="[fill] FILL: KLIK A"; fillModeBtn.BackgroundColor3=Color3.fromRGB(40,110,170)
+		disableAllModes(); fillMode=true; fillPointA=nil; fillPending=false
+		fillModeBtn.Text="[fill] FILL: KLIK A"; fillModeBtn.BackgroundColor3=Color3.fromRGB(40,110,170)
+	else fillModeBtn.Text="[fill] FILL: OFF"; fillModeBtn.BackgroundColor3=Color3.fromRGB(50,80,110); fillPointA=nil; fillPending=false end
+	updateQuickDisableBtn(); updateCrosshairColor()
+end)
+
+-- [V14] UNDO / REDO buttons
+undoBtn.MouseButton1Click:Connect(function() doUndo(); updateBrushBtn() end)
+redoBtn.MouseButton1Click:Connect(function() doRedo(); updateBrushBtn() end)
+
+ulangOutsideBtn.MouseButton1Click:Connect(function() doUndo(); updateBrushBtn() end)
+
+local function snapMatListToPanel()
+	local pp=pluginFrame.AbsolutePosition; local ps=pluginFrame.AbsoluteSize
+	matListPanel.Position=UDim2.new(0,pp.X+ps.X+6,0,pp.Y)
+end
+matListToggleBtn.MouseButton1Click:Connect(function()
+	showMaterialList=not showMaterialList
+	if showMaterialList then snapMatListToPanel(); matListPanel.Visible=true else matListPanel.Visible=false end
+end)
+closeMatBtn.MouseButton1Click:Connect(function() showMaterialList=false; matListPanel.Visible=false end)
+local lastSnapTime=0
+RunService.RenderStepped:Connect(function()
+	if showMaterialList and matListPanel.Visible then
+		local t=tick(); if t-lastSnapTime>0.1 then snapMatListToPanel(); lastSnapTime=t end
+	end
+end)
+
+clearBtn.MouseButton1Click:Connect(function()
+	clearProject(); disableAllModes()
+	clearBtn.Text="OK CLEARED"; clearBtn.BackgroundColor3=Color3.fromRGB(55,160,75)
+	task.wait(1.2); clearBtn.Text="[trash] CLEAR"; clearBtn.BackgroundColor3=Color3.fromRGB(140,40,40)
+end)
+
+convertBtn.MouseButton1Click:Connect(function()
+	local total=0; for _,list in pairs(terrainDataByMaterial) do total=total+#list end; total=total+#roadData
+	if total==0 then
+		convertBtn.Text="[!] Tidak ada data"; convertBtn.BackgroundColor3=Color3.fromRGB(170,130,50)
+		task.wait(2); convertBtn.Text="[fast] KONVERSI SCRIPT"; convertBtn.BackgroundColor3=Color3.fromRGB(0,110,230); return
+	end
+	convertBtn.Text="CONVERTING..."; convertBtn.BackgroundColor3=Color3.fromRGB(230,175,0); task.wait(0.3)
+	local sc=generateScript()
+	if sc then
+		addScriptToList("Terrain_V16_"..os.date("%H%M%S"),sc)
+		convertBtn.Text="DONE OK"; convertBtn.BackgroundColor3=Color3.fromRGB(40,160,70)
+		scriptListPanel.Visible=true; scriptListPanel.Size=UDim2.new(0,PANEL_W,0,PANEL_H)
+		task.wait(1); clearProject(); disableAllModes()
+		task.wait(1); convertBtn.Text="[fast] KONVERSI SCRIPT"; convertBtn.BackgroundColor3=Color3.fromRGB(0,110,230)
+	end
+end)
+
+closeListBtn.MouseButton1Click:Connect(function() scriptListPanel.Visible=false; scriptListPanel.Size=UDim2.new(0,PANEL_W,0,0) end)
+
+-- =====================================================
+-- HOVER TRACKER
+-- =====================================================
+local guiHovered=false
+local function setHover(f) f.MouseEnter:Connect(function() guiHovered=true end); f.MouseLeave:Connect(function() guiHovered=false end) end
+task.defer(function()
+	setHover(pluginFrame); setHover(matListPanel); setHover(scriptListPanel)
+	setHover(toggleLogo); setHover(quickDisableBtn); setHover(ulangOutsideBtn); setHover(matListToggleBtn)
+	setHover(biomePanel); setHover(colorPickerPanel)
+	setHover(f3xPanel); setHover(arcPanel)
+end)
+
+-- =====================================================
+-- [V14] KEYBOARD SHORTCUTS: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
+-- =====================================================
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+
+	-- Keyboard shortcuts (jangan kalau lagi ngetik di TextBox)
+	local focused = UserInputService:GetFocusedTextBox()
+	if focused then return end
+
+	local ctrl  = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+	local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)   or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+
+	if input.UserInputType == Enum.UserInputType.Keyboard then
+		if ctrl and input.KeyCode == Enum.KeyCode.Z and not shift then
+			doUndo(); updateBrushBtn(); updateUndoRedoBtns(); return
+		end
+		if ctrl and (input.KeyCode == Enum.KeyCode.Y or (input.KeyCode == Enum.KeyCode.Z and shift)) then
+			doRedo(); updateBrushBtn(); updateUndoRedoBtns(); return
+		end
+	end
+
+	-- Mouse / touch
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+	if guiHovered then return end
+
+	-- [V16] F3X SELECT/MOVE mode - intercept click on parts
+	if f3xMode and (f3xTool=="SELECT" or f3xTool=="MOVE" or f3xTool=="RESIZE" or f3xTool=="ROTATE" or f3xTool=="COLOR" or f3xTool=="ANCHOR" or f3xTool=="LOCK" or f3xTool=="CLONE") then
+		local target = mouse.Target
+		if target and not target:IsA("Terrain") and target.Name ~= "TB_BrushCursor" and not target.Name:find("^TB_") then
+			local additive = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+			f3xSelectPart(target, additive)
+			refreshF3XInfo()
+			-- Immediate actions
+			if f3xTool=="ANCHOR" then f3xAnchorToggle()
+			elseif f3xTool=="LOCK" then f3xLockToggle()
+			elseif f3xTool=="CLONE" then f3xCloneSelected(); refreshF3XInfo()
+			elseif f3xTool=="DELETE" then f3xDeleteSelected(); refreshF3XInfo()
+			elseif f3xTool=="COLOR" then
+				-- Auto-apply current material color to part
+				local c = customMatColors[currentMaterial] or materialColors[currentMaterial] or Color3.fromRGB(150,150,150)
+				local matE = materialEnum[currentMaterial]
+				f3xColorSelected(c, matE)
+			end
+		end
+		return
+	end
+
+	-- [V16] ARC MODE
+	if arcMode then
+		local pos = getSnappedWorldPos(); if not pos then return end
+		if arcTool == "DOME" then
+			doArcDome(pos)
+			arcInfoLbl.Text = "[OK] Dome dibuat di "..math.floor(pos.X)..","..math.floor(pos.Y)..","..math.floor(pos.Z)
+		elseif arcTool == "ARCWALL" or arcTool == "TRENCH" or arcTool == "RAMP" then
+			if not arcPointA then
+				arcPointA = pos; arcPending = true
+				arcInfoLbl.Text = "[OK] Titik A set! Klik titik B..."
+				for _,b in pairs(arcToolBtns) do
+					if arcToolBtns[arcTool] == b then b.Text = b.Text:gsub("KLIK titik A","KLIK titik B") end
+				end
+			else
+				-- Execute
+				if arcTool == "ARCWALL" then doArcWall(arcPointA, pos)
+				elseif arcTool == "TRENCH" then doTrench(arcPointA, pos)
+				elseif arcTool == "RAMP" then doRamp(arcPointA, pos) end
+				arcInfoLbl.Text = "[OK] "..arcTool.." selesai!"
+				arcPointA = nil; arcPending = false
+			end
+		end
+		return
+	end
+
+	local pos = getSnappedWorldPos()
+
+	-- [V14] FILL MODE: klik titik A, lalu titik B
+	if fillMode then
+		if not pos then return end
+		if not fillPointA then
+			fillPointA = pos
+			fillPending = true
+			fillModeBtn.Text = "[fill] FILL: KLIK B  (A="..math.floor(pos.X)..","..math.floor(pos.Y)..","..math.floor(pos.Z)..")"
+			fillModeBtn.BackgroundColor3 = Color3.fromRGB(60,160,220)
+		else
+			doFill(fillPointA, pos)
+			fillPointA = nil; fillPending = false
+			fillModeBtn.Text = "[fill] FILL: KLIK A"
+			fillModeBtn.BackgroundColor3 = Color3.fromRGB(40,110,170)
+			updateUndoRedoBtns()
+		end
+		return
+	end
+
+	-- Part->Terrain
+	if partToTerrainMode then
+		local target = mouse.Target
+		if target and target:IsA("BasePart") and not target:IsA("Terrain") then
+			local ok, detectedShape = convertPartToTerrain(target)
+			if ok then
+				local shapeStr = detectedShape=="ball" and "[circle] Bola" or detectedShape=="cylinder" and "[diamond] Silinder" or "[square] Kotak"
+				partToTerrainBtn.Text = "[OK] "..shapeStr
+				task.delay(1.5, function() if partToTerrainMode then partToTerrainBtn.Text="[brick] PILIH PART!" end end)
+			end
+		end; return
+	end
+
+	if not pos then return end
+	if tapMode and placementEnabled then tapPlaceTerrain(pos); return end
+	isMouseDown = true
+
+	if smoothMode and placementEnabled then lastBrushPos=nil; smoothTerrain(pos)
+	elseif raiseMode and placementEnabled then lastBrushPos=nil; sculptTerrain(pos,true)
+	elseif lowerMode and placementEnabled then lastBrushPos=nil; sculptTerrain(pos,false)
+	elseif flattenMode and placementEnabled then lastBrushPos=nil; flattenTerrain(pos)
+	elseif paintMode and placementEnabled then lastBrushPos=nil; paintTerrain(pos)
+	elseif roadMode and placementEnabled then lastRoadPos=nil; brushRoad(pos)
+	elseif tunnelMode then createTunnel(pos)
+	elseif placementEnabled then lastBrushPos=nil; brushTerrainOnly_Pure(pos) end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		isMouseDown=false; lastBrushPos=nil; lastRoadPos=nil; lastEraserPos=nil
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not isMouseDown or guiHovered then return end
+	local pos = getSnappedWorldPos(); if not pos then return end
+	if smoothMode and placementEnabled then smoothTerrain(pos)
+	elseif raiseMode and placementEnabled then sculptTerrain(pos,true)
+	elseif lowerMode and placementEnabled then sculptTerrain(pos,false)
+	elseif flattenMode and placementEnabled then flattenTerrain(pos)
+	elseif paintMode and placementEnabled then paintTerrain(pos)
+	elseif roadMode and placementEnabled then brushRoad(pos)
+	elseif placementEnabled and not tunnelMode then brushTerrainOnly_Pure(pos) end
+end)
+
+-- =====================================================
+-- INIT
+-- =====================================================
+matBtn.Text=materialNames[currentMaterial] or currentMaterial
+updateBrushBtn(); updateQuickDisableBtn(); updateIndicatorVisibility(); updateCrosshairColor(); updateUndoRedoBtns()
+updateBrushCursorColor()
+print("[TERRAIN BUILDER V16] [OK] Siap! | Pemilik: SYGKMUNII | Remake By Zeyy")
+print("  -> [target] Brush Cursor 3D di terrain - lingkaran nyata ngikut mouse")
+print("  -> [tool] F3X Tools - Select/Move/Resize/Rotate/Delete/Clone/Anchor")
+print("  -> [wave] Arc/Dome - Dome, Arc Wall, Trench, Ramp terrain tools")
